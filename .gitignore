@@ -1,0 +1,50 @@
+# Gitignore for KH9 Satellite Image Processing
+
+# Python
+__pycache__/
+*.pyc
+*.pyd
+*.pyo
+.Python
+env/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# IDEs
+.idea/
+.vscode/
+*.iml
+
+# OS generated files
+.DS_Store
+.Trashes
+Thumbs.db
+
+# Gemini CLI
+.gemini/
+
+# Project-specific output directories and temporary files
+results_kh_derivatives/
+data/aux_files/
+data/Basemaps/.gcp_picker_cache/
+kh_modules/*/tmp_magick/
+*.log
+*.tfwx
+*.aux.xml
+*.tfw
+*.vrt
+*.ovr
+.gcp_picker_cache/
+
+# Local assistant/session artifacts
+.claude/
+
+# Heavy data (keep repo code-first)
+data/images/
+data/dem/
+data/Basemaps/
+
+# Raw archives
+*.tgz
+*.tar.gz

@@ -1,0 +1,65 @@
+-------------------------
+GCP_Picker
+-------------------------
+
+python gcp_picker.py
+
+-------------------------
+KH_pipeline run full
+-------------------------
+python KH_pipeline.py --mode mosaic  --img1 D3C1213-200366F027 --img2 D3C1213-200366A028 --aoi-path "/home/developer/KH_Sat_Imgery_Processing/data/aoi/Pella_Pieria_Imathia.shp"
+
+Args
+--skip-preprocess 
+--skip-process
+--no-resume
+--source-dem
+--aoi-buffer-m 
+
+-------------------------
+Crop_ROtate:
+-------------------------
+
+  - All images, defaults: python kh_modules/kh_preprocessing_module/stages/stage_a3_crop_rotate.py --measure-border
+  - One image by path: python kh_modules/kh_preprocessing_module/stages/stage_a3_crop_rotate.py --measure-border --one-image /home/developer/KH_Sat_Imgery_Processing/data/
+    images/extracted/D3C1213-200366F048
+- Via orchestrator (all stages): python KH_pipeline.py --mode mosaic --measure-border
+  - Via orchestrator for one pair only: python KH_pipeline.py --mode mosaic --measure-border --img1 D3C1213-200366F048 --img2 D3C1213-200366A049
+
+
+-------------------------
+BA Finetune
+-------------------------
+
+python KH_pipeline.py \
+--img1 D3C1213-200366F027 \
+--img2 D3C1213-200366A028 \
+--skip-preprocess \
+--processing-srs EPSG:2100 \
+--post-translate \
+--camera-weight 1.0 \
+--use-dem2gcp \
+--aoi-path data/aoi/Pella_Pieria_Imathia.shp \
+--skip-postprocess \
+--resume \
+
+
+The flow is now:
+
+  1. BA pass2 → ref1_p2/ref2_p2
+  2. val2 mapproject
+  3. Post-translate → shifts ref1_p2/ref2_p2 in place → val_pt mapproject
+  4. dem2gcp stereo (uses translated ref1_p2/ref2_p2) → dense GCPs
+  5. BA pass3 (uses translated pass2 as input) → ref1_p3/ref2_p3
+  6. ref1_final = pass3 (if dem2gcp) or pass2 (already translated)
+  7. Full-res inference from ref1_final
+
+-------------------------
+RPC Refinement
+-------------------------
+
+  python kh_modules/kh_postprocessing_module/stages/stage_c2_rpc_refinement.py \
+  --pair-dir results_kh_derivatives/results_ASP/D3C1213-200366F027_D3C1213-200366A028 \
+  --img-id D3C1213-200366F027 --img-id D3C1213-200366A028 \
+  --order 2
+  
