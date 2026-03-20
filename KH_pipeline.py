@@ -503,6 +503,14 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     ap.add_argument("--pairs-dem-root", default=str(DEFAULT_PAIRS_DEM_ROOT))
     ap.add_argument("--results-asp-root", default=str(DEFAULT_RESULTS_ASP_ROOT))
     ap.add_argument("--results-rpc-root", default=str(DEFAULT_RESULTS_RPC_ROOT))
+    ap.add_argument(
+        "--final-nitf-root",
+        default=None,
+        help=(
+            "Optional final destination for NITF outputs (e.g. a Windows path). "
+            "After C1 completes, NITF files are copied there and a sentinel is left in WSL."
+        ),
+    )
     ap.add_argument("--sample-tsai", default=str(DEFAULT_TEMPLATE_SUB16))
 
     ap.add_argument("--gcp-dir", default=None)
@@ -556,6 +564,21 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         default=0.995,
         help="Minimum AOI coverage ratio [0,1] for selected tiles (default: 0.995).",
     )
+    ap.add_argument(
+        "--aoi-overlap-m",
+        type=float,
+        default=3000.0,
+        help="Tile overlap in meters for AOI-driven tiling (default: 3000).",
+    )
+
+    ap.add_argument("--tile-F-cam", action="store_true", default=True,
+                    help="Generate NITF tiles for F-camera images (default: yes).")
+    ap.add_argument("--no-tile-F-cam", action="store_false", dest="tile_F_cam",
+                    help="Skip NITF generation for F-camera images.")
+    ap.add_argument("--tile-A-cam", action="store_true", default=False,
+                    help="Generate NITF tiles for A-camera images (default: no).")
+    ap.add_argument("--no-tile-A-cam", action="store_false", dest="tile_A_cam",
+                    help="Skip NITF generation for A-camera images.")
 
     # Tile-mode args (--mode tile)
     ap.add_argument(
@@ -682,6 +705,8 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         ap.error("--aoi-max-tiles must be >= 1.")
     if not (0.0 < args.aoi_coverage_threshold <= 1.0):
         ap.error("--aoi-coverage-threshold must be in (0, 1].")
+    if args.aoi_overlap_m < 0:
+        ap.error("--aoi-overlap-m must be >= 0.")
     if args.rpc_refinement_max_gcp < 1:
         ap.error("--rpc-refinement-max-gcp must be >= 1.")
 
@@ -1271,10 +1296,16 @@ def main(argv: List[str]) -> int:
                         str(args.aoi_max_tiles),
                         "--aoi-coverage-threshold",
                         str(args.aoi_coverage_threshold),
+                        "--aoi-overlap-m",
+                        str(args.aoi_overlap_m),
                     ]
                 )
                 if args.aoi_layer:
                     c1_cmd.extend(["--aoi-layer", args.aoi_layer])
+            c1_cmd.append("--tile-F-cam" if args.tile_F_cam else "--no-tile-F-cam")
+            c1_cmd.append("--tile-A-cam" if args.tile_A_cam else "--no-tile-A-cam")
+            if args.final_nitf_root:
+                c1_cmd.extend(["--final-nitf-root", str(Path(args.final_nitf_root).resolve())])
             if args.testing:
                 c1_cmd.append("--testing")
             if args.run_label:

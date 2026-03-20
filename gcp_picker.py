@@ -36,6 +36,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -54,6 +56,8 @@ except Exception:
 DEFAULT_GEOID = Path("/home/developer/StereoPipeline-3.6.0/share/geoids/egm96-5.jp2")
 DEFAULT_OUT_DIR = Path("data/aux_files/GCPs")
 DEFAULT_ESRI_WMTS = "https://services.arcgisonline.com/arcgis/rest/services/World_Imagery/MapServer/WMTS/1.0.0/WMTSCapabilities.xml"
+# Legacy local basemap dir removed — ESRI WorldImagery is now the default.
+# Keep the constant for backward compatibility with any CLI invocation using --basemaps-dir.
 DEFAULT_BASEMAPS_DIR = Path("data/Basemaps")
 DEFAULT_DEM_GEOID_BIN = Path("/home/developer/StereoPipeline-3.6.0/bin/dem_geoid")
 DEFAULT_GEOID_PRECOMP_MAX_SIDE = 2500
@@ -92,23 +96,23 @@ def _paint(text: str, color: str, bold: bool = False) -> str:
 def _header(title: str, color: Optional[str] = None) -> None:
     bar = "=" * len(title)
     c = _BLUE if color is None else color
-    print(_paint(f"\n{bar}\n{title}\n{bar}", c, bold=True))
+    print(_paint(f"\n{bar}\n{title}\n{bar}", c, bold=True), flush=True)
 
 
 def _log_info(msg: str) -> None:
-    print(f"{_paint('[INFO]', _BLUE, bold=True)} {msg}")
+    print(f"{_paint('[INFO]', _BLUE, bold=True)} {msg}", flush=True)
 
 
 def _log_ok(msg: str) -> None:
-    print(f"{_paint('[OK]', _GREEN, bold=True)} {msg}")
+    print(f"{_paint('[OK]', _GREEN, bold=True)} {msg}", flush=True)
 
 
 def _log_warn(msg: str) -> None:
-    print(f"{_paint('[WARN]', _YELLOW, bold=True)} {msg}")
+    print(f"{_paint('[WARN]', _YELLOW, bold=True)} {msg}", flush=True)
 
 
 def _log_error(msg: str) -> None:
-    print(f"{_paint('[ERROR]', _RED, bold=True)} {msg}")
+    print(f"{_paint('[ERROR]', _RED, bold=True)} {msg}", flush=True)
 
 
 @dataclass
@@ -223,6 +227,59 @@ class RasterView:
     nodata: Optional[float]
 
 
+def guess_fullres_from_sub16_path(path: Path) -> Optional[Path]:
+    """Best-effort map from *_sub16 raster path to full-resolution raster path."""
+    name = path.name
+    cands: List[Path] = []
+    if "_mosaic_sub16.tif" in name:
+        cands.append(path.with_name(name.replace("_mosaic_sub16.tif", "_mosaic.tif")))
+    if name.endswith("_sub16.tif"):
+        cands.append(path.with_name(name.replace("_sub16.tif", ".tif")))
+    stem = path.stem
+    if "_sub16" in stem:
+        cands.append(path.with_name(stem.replace("_sub16", "", 1) + path.suffix))
+    for c in cands:
+        if c.is_file():
+            return c
+    return None
+
+
+def ensure_sub4_from_sub16(sub16_path: Path) -> Path:
+    """Build or reuse *_mosaic_sub4.tif from full mosaic for better GCP targeting."""
+    name = sub16_path.name
+    if "_mosaic_sub16.tif" not in name:
+        return sub16_path
+    sub4_path = sub16_path.with_name(name.replace("_mosaic_sub16.tif", "_mosaic_sub4.tif"))
+    if sub4_path.is_file():
+        return sub4_path
+    full_path = guess_fullres_from_sub16_path(sub16_path)
+    if full_path is None or not full_path.is_file():
+        return sub16_path
+    ds = gdal.Open(str(full_path), gdal.GA_ReadOnly)
+    if ds is None:
+        return sub16_path
+    fw, fh = int(ds.RasterXSize), int(ds.RasterYSize)
+    out_w = max(1, fw // 4)
+    out_h = max(1, fh // 4)
+    _log_info(f"Building sub4 mosaic for targeting: {sub4_path.name} ({out_w}x{out_h})")
+    try:
+        gdal.Translate(
+            str(sub4_path),
+            ds,
+            width=out_w,
+            height=out_h,
+            resampleAlg="bilinear",
+            creationOptions=["COMPRESS=LZW", "TILED=YES", "BIGTIFF=IF_SAFER"],
+        )
+    except Exception as exc:
+        _log_warn(f"Failed to build sub4 mosaic ({exc}); using sub16 instead.")
+        return sub16_path
+    if sub4_path.is_file():
+        _log_ok(f"Sub4 mosaic ready: {sub4_path.name}")
+        return sub4_path
+    return sub16_path
+
+
 def open_raster_for_view(path: Path, max_display_px: int = 2200, pmin: float = 2.0, pmax: float = 98.0) -> RasterView:
     ds = gdal.Open(str(path), gdal.GA_ReadOnly)
     if ds is None:
@@ -231,9 +288,13 @@ def open_raster_for_view(path: Path, max_display_px: int = 2200, pmin: float = 2
     if w <= 0 or h <= 0:
         raise RuntimeError(f"Invalid raster size for {path}: {w}x{h}")
 
-    scale = min(1.0, float(max_display_px) / float(max(w, h)))
-    bw = max(1, int(round(w * scale)))
-    bh = max(1, int(round(h * scale)))
+    # max_display_px <= 0 means: load/render at native raster resolution.
+    if int(max_display_px) <= 0:
+        bw, bh = w, h
+    else:
+        scale = min(1.0, float(max_display_px) / float(max(w, h)))
+        bw = max(1, int(round(w * scale)))
+        bh = max(1, int(round(h * scale)))
 
     band_count = int(ds.RasterCount)
     nodata: Optional[float] = None
@@ -309,11 +370,17 @@ def sample_raster_nearest(ds: gdal.Dataset, gt: Tuple[float, float, float, float
 def _find_local_basemap_rasters(basemaps_dir: Path) -> List[Path]:
     if not basemaps_dir.is_dir():
         return []
+    cache_dir = (basemaps_dir / ".gcp_picker_cache").resolve()
     exts = {".ecw", ".tif", ".tiff", ".geotiff", ".jp2", ".img", ".vrt"}
     candidates: List[Path] = []
     for p in basemaps_dir.rglob("*"):
         if not p.is_file():
             continue
+        try:
+            if cache_dir in p.resolve().parents:
+                continue
+        except Exception:
+            pass
         if p.suffix.lower() not in exts:
             continue
         # Verify GDAL can open it as raster.
@@ -349,8 +416,12 @@ def _ensure_overviews(path: Path, levels: List[int]) -> None:
         ds = None
 
 
-def _prepare_local_basemap_vrt(basemaps_dir: Path) -> Optional[Path]:
-    rasters = _find_local_basemap_rasters(basemaps_dir)
+def _prepare_local_basemap_vrt(
+    basemaps_dir: Path,
+    rasters: Optional[List[Path]] = None,
+    cache_key: str = "all",
+) -> Optional[Path]:
+    rasters = list(rasters) if rasters is not None else _find_local_basemap_rasters(basemaps_dir)
     if not rasters:
         return None
     # Build pyramids on source rasters when possible for faster interactive warps.
@@ -358,7 +429,8 @@ def _prepare_local_basemap_vrt(basemaps_dir: Path) -> Optional[Path]:
         _ensure_overviews(rp, [2, 4, 8, 16, 32, 64])
     cache_dir = basemaps_dir / ".gcp_picker_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    vrt_path = cache_dir / "local_basemap.vrt"
+    key = re.sub(r"[^a-zA-Z0-9_.-]+", "_", cache_key).strip("_") or "all"
+    vrt_path = cache_dir / f"local_basemap_{key}.vrt"
     src_list = [str(p) for p in rasters]
     try:
         gdal.BuildVRT(str(vrt_path), src_list)
@@ -680,6 +752,38 @@ def save_pair_points(csv1: Path, csv2: Path, points: List[GCPPair]) -> None:
             )
 
 
+def _csv_has_data_rows(path: Path) -> bool:
+    if not path.exists() or not path.is_file():
+        return False
+    try:
+        with path.open("r", encoding="utf-8", newline="") as f:
+            reader = csv.reader(f)
+            # Header
+            next(reader, None)
+            for row in reader:
+                if not row:
+                    continue
+                if any(str(v).strip() != "" for v in row):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def cleanup_empty_pair_csvs(csv1: Path, csv2: Path) -> int:
+    removed = 0
+    for p in (csv1, csv2):
+        if _csv_has_data_rows(p):
+            continue
+        try:
+            if p.exists():
+                p.unlink()
+                removed += 1
+        except Exception:
+            continue
+    return removed
+
+
 class PairPicker:
     def __init__(
         self,
@@ -701,6 +805,8 @@ class PairPicker:
         window_height_px: int,
         dem_geoid_bin: Path,
         ref_display_override: Optional[np.ndarray],
+        img1_to_sub16_scale: Tuple[float, float] = (1.0, 1.0),
+        img2_to_sub16_scale: Tuple[float, float] = (1.0, 1.0),
     ) -> None:
         self.img1 = img1
         self.img2 = img2
@@ -718,6 +824,8 @@ class PairPicker:
         self.window_width_px = int(window_width_px)
         self.window_height_px = int(window_height_px)
         self.dem_geoid_bin = Path(dem_geoid_bin)
+        self.img1_to_sub16_scale = img1_to_sub16_scale
+        self.img2_to_sub16_scale = img2_to_sub16_scale
         self._geoid_tmp_counter = 0
         self._geoid_cache: Dict[Tuple[float, float], float] = {}
         self.geoid_use_dem_geoid = False
@@ -761,6 +869,15 @@ class PairPicker:
         self.pan_state: Optional[Tuple[object, float, float]] = None
         self.pick_button: int = 3  # right-click for point measurements
         self.measure_enabled: bool = False
+        self.linked_views: bool = False
+        self._syncing_views: bool = False
+        self.last_refresh_t: float = 0.0
+        self._refresh_timer = None
+        self._refresh_delay_ms = 120
+        self.img1_full_ds: Optional[gdal.Dataset] = None
+        self.img2_full_ds: Optional[gdal.Dataset] = None
+        self.img1_full_scale: Tuple[float, float] = (1.0, 1.0)
+        self.img2_full_scale: Tuple[float, float] = (1.0, 1.0)
 
         # Start with a manageable canvas close to the target window size.
         self.fig = plt.figure(figsize=(max(8.0, self.window_width_px / 100.0), max(5.0, self.window_height_px / 100.0)), facecolor="#005F6B")
@@ -799,6 +916,7 @@ class PairPicker:
         }
 
         self._draw_base()
+        self._update_status_now("Ready.")
         if MplButton is None:
             raise RuntimeError("matplotlib Button widget is unavailable.")
         self.measure_button = MplButton(self.ax_measure_btn, "M OFF")
@@ -818,6 +936,15 @@ class PairPicker:
         self._update_status("Ready.")
         self._redraw_points()
 
+        # Keep image/reference views linked for any limit change (wheel, pan,
+        # toolbar zoom box, list navigation, etc.).
+        self.cid_xlim1 = self.ax1.callbacks.connect("xlim_changed", self._on_limits_changed)
+        self.cid_ylim1 = self.ax1.callbacks.connect("ylim_changed", self._on_limits_changed)
+        self.cid_xlim2 = self.ax2.callbacks.connect("xlim_changed", self._on_limits_changed)
+        self.cid_ylim2 = self.ax2.callbacks.connect("ylim_changed", self._on_limits_changed)
+        self.cid_xlimr = self.axr.callbacks.connect("xlim_changed", self._on_limits_changed)
+        self.cid_ylimr = self.axr.callbacks.connect("ylim_changed", self._on_limits_changed)
+
         self.cid_click = self.fig.canvas.mpl_connect("button_press_event", self._on_button_press)
         self.cid_release = self.fig.canvas.mpl_connect("button_release_event", self._on_button_release)
         self.cid_motion = self.fig.canvas.mpl_connect("motion_notify_event", self._on_motion)
@@ -828,31 +955,33 @@ class PairPicker:
         self.ax1.set_facecolor("black")
         self.ax2.set_facecolor("black")
         self.axr.set_facecolor("black")
-        self.ax1.imshow(
+        self.im1_artist = self.ax1.imshow(
             self.img1.display,
             cmap="gray",
             extent=[0, self.img1.width, self.img1.height, 0],
             interpolation="nearest",
             aspect="equal",
         )
-        self.ax2.imshow(
+        self.ax1.set_adjustable("box")
+        self.im2_artist = self.ax2.imshow(
             self.img2.display,
             cmap="gray",
             extent=[0, self.img2.width, self.img2.height, 0],
             interpolation="nearest",
             aspect="equal",
         )
+        self.ax2.set_adjustable("box")
         ref_disp = self.ref_display_override if self.ref_display_override is not None else self.map_view.display
         ref_alpha = None if self.ref_display_override is not None else self.map_view.display_alpha
         if ref_disp.ndim == 4:
-            self.axr.imshow(
+            self.imr_artist = self.axr.imshow(
                 ref_disp,
                 extent=[0, self.map_view.width, self.map_view.height, 0],
                 interpolation="nearest",
                 aspect="equal",
             )
         elif ref_disp.ndim == 3:
-            self.axr.imshow(
+            self.imr_artist = self.axr.imshow(
                 ref_disp,
                 extent=[0, self.map_view.width, self.map_view.height, 0],
                 interpolation="nearest",
@@ -860,7 +989,7 @@ class PairPicker:
                 alpha=ref_alpha,
             )
         else:
-            self.axr.imshow(
+            self.imr_artist = self.axr.imshow(
                 ref_disp,
                 cmap="gray",
                 extent=[0, self.map_view.width, self.map_view.height, 0],
@@ -868,6 +997,7 @@ class PairPicker:
                 aspect="equal",
                 alpha=ref_alpha,
             )
+        self.axr.set_adjustable("box")
 
         self.ax1.set_title(
             f"Image 1: {self.img1_id}",
@@ -921,6 +1051,7 @@ class PairPicker:
             ax.set_aspect("equal", adjustable="datalim")
             ax.set_xlim(0, rv.width)
             ax.set_ylim(rv.height, 0)
+            ax.set_autoscale_on(False)
             ax.set_xlabel("")
             ax.set_ylabel("")
             ax.set_xticks([])
@@ -979,6 +1110,14 @@ class PairPicker:
             f"pending2={self._fmt_xy(self.pending_col2, self.pending_row2)} | {msg}"
         )
         self.fig.canvas.draw_idle()
+
+    def _update_status_now(self, msg: str) -> None:
+        self._update_status(msg)
+        try:
+            self.fig.canvas.draw()
+            self.fig.canvas.flush_events()
+        except Exception:
+            pass
 
     @staticmethod
     def _fmt_xy(col: Optional[float], row: Optional[float]) -> str:
@@ -1247,6 +1386,7 @@ class PairPicker:
 
     def _on_reset_views_clicked(self, _event) -> None:
         self._reset_all_views()
+        self._schedule_refresh_images(delay_ms=40)
         self._update_status("Views reset to full extent.")
 
     def _refresh_measure_button(self) -> None:
@@ -1299,14 +1439,41 @@ class PairPicker:
         ax.set_xlim(nx0, nx1)
         ax.set_ylim(ny0, ny1)
 
+    def _sub16_to_display_img1(self, col: float, row: float) -> Tuple[float, float]:
+        sx, sy = self.img1_to_sub16_scale
+        sx = sx if sx > 0 else 1.0
+        sy = sy if sy > 0 else 1.0
+        return float(col) / sx, float(row) / sy
+
+    def _sub16_to_display_img2(self, col: float, row: float) -> Tuple[float, float]:
+        sx, sy = self.img2_to_sub16_scale
+        sx = sx if sx > 0 else 1.0
+        sy = sy if sy > 0 else 1.0
+        return float(col) / sx, float(row) / sy
+
+    def _display_to_sub16_img1(self, col: float, row: float) -> Tuple[float, float]:
+        sx, sy = self.img1_to_sub16_scale
+        sx = sx if sx > 0 else 1.0
+        sy = sy if sy > 0 else 1.0
+        return float(col) * sx, float(row) * sy
+
+    def _display_to_sub16_img2(self, col: float, row: float) -> Tuple[float, float]:
+        sx, sy = self.img2_to_sub16_scale
+        sx = sx if sx > 0 else 1.0
+        sy = sy if sy > 0 else 1.0
+        return float(col) * sx, float(row) * sy
+
     def _navigate_to_point(self, pid: int, from_img: str) -> None:
         p = self._get_point_by_pid(pid)
         if p is None:
             return
-        self._center_axis_on(self.ax1, p.col1, p.row1)
-        self._center_axis_on(self.ax2, p.col2, p.row2)
+        c1, r1 = self._sub16_to_display_img1(p.col1, p.row1)
+        c2, r2 = self._sub16_to_display_img2(p.col2, p.row2)
+        self._center_axis_on(self.ax1, c1, r1)
+        self._center_axis_on(self.ax2, c2, r2)
         rx, ry = self._ref_pixel_from_lonlat(p.lon, p.lat)
         self._center_axis_on(self.axr, rx, ry)
+        self._schedule_refresh_images(delay_ms=40)
         self.fig.canvas.draw_idle()
         self._update_status(f"Navigated to point {from_img}.{pid}")
 
@@ -1349,7 +1516,7 @@ class PairPicker:
                     label = f"im2.{p.pid} ({p.col2:.1f}, {p.row2:.1f})"
                 else:
                     x_ref, y_ref = _tx(self.ct_wgs_to_map, p.lon, p.lat)
-                    label = f"ref.{p.pid} (X={x_ref:.1f}, Y={y_ref:.1f})"
+                    label = f"ref.{p.pid} (X={x_ref:.1f}, Y={y_ref:.1f}, h={p.h:.2f})"
                 is_sel = self.selected_pid == p.pid
                 txt = ax.text(
                     0.03,
@@ -1375,10 +1542,12 @@ class PairPicker:
     def _redraw_points(self) -> None:
         self._clear_markers()
         for p in self.points:
-            m1, = self.ax1.plot(p.col1, p.row1, "rx", ms=8, mew=1.8)
-            t1 = self.ax1.text(p.col1 + 14, p.row1 + 14, f"im1.{p.pid}", color="red", fontsize=8)
-            m2, = self.ax2.plot(p.col2, p.row2, "rx", ms=8, mew=1.8)
-            t2 = self.ax2.text(p.col2 + 14, p.row2 + 14, f"im2.{p.pid}", color="red", fontsize=8)
+            c1, r1 = self._sub16_to_display_img1(p.col1, p.row1)
+            c2, r2 = self._sub16_to_display_img2(p.col2, p.row2)
+            m1, = self.ax1.plot(c1, r1, "rx", ms=8, mew=1.8)
+            t1 = self.ax1.text(c1 + 14, r1 + 14, f"im1.{p.pid}", color="red", fontsize=8)
+            m2, = self.ax2.plot(c2, r2, "rx", ms=8, mew=1.8)
+            t2 = self.ax2.text(c2 + 14, r2 + 14, f"im2.{p.pid}", color="red", fontsize=8)
             rx, ry = self._ref_pixel_from_lonlat(p.lon, p.lat)
             mr, = self.axr.plot(rx, ry, "rx", ms=8, mew=1.8)
             tr = self.axr.text(rx + 14, ry + 14, str(p.pid), color="red", fontsize=8, clip_on=True)
@@ -1440,6 +1609,182 @@ class PairPicker:
         y_out = (high, low)
         return (x0, x1), y_out
 
+    def _viewport_norm(self, ax) -> Tuple[float, float, float, float]:
+        """Viewport as normalized [0,1] box in image coordinates (x0,x1,y0,y1)."""
+        w, h = self.axis_bounds[ax]
+        x0, x1 = sorted((float(ax.get_xlim()[0]), float(ax.get_xlim()[1])))
+        y0, y1 = float(ax.get_ylim()[0]), float(ax.get_ylim()[1])
+        y_low, y_high = sorted((y0, y1))
+        return (
+            max(0.0, min(1.0, x0 / float(w))),
+            max(0.0, min(1.0, x1 / float(w))),
+            max(0.0, min(1.0, y_low / float(h))),
+            max(0.0, min(1.0, y_high / float(h))),
+        )
+
+    def _axis_window_and_outsize(self, ax, rv: RasterView) -> Tuple[int, int, int, int, int, int]:
+        x0, x1 = sorted((float(ax.get_xlim()[0]), float(ax.get_xlim()[1])))
+        y0, y1 = float(ax.get_ylim()[0]), float(ax.get_ylim()[1])
+        y_low, y_high = sorted((y0, y1))
+
+        c0 = max(0, min(rv.width - 1, int(math.floor(x0))))
+        c1 = max(c0 + 1, min(rv.width, int(math.ceil(x1))))
+        r0 = max(0, min(rv.height - 1, int(math.floor(y_low))))
+        r1 = max(r0 + 1, min(rv.height, int(math.ceil(y_high))))
+        win_w = max(1, c1 - c0)
+        win_h = max(1, r1 - r0)
+
+        bbox = ax.get_window_extent()
+        panel_w = max(256, int(round(float(bbox.width))))
+        panel_h = max(256, int(round(float(bbox.height))))
+        out_w = min(max(384, int(panel_w * 1.3)), 1600, win_w)
+        out_h = min(max(384, int(panel_h * 1.3)), 1600, win_h)
+        return c0, r0, win_w, win_h, out_w, out_h
+
+    def _open_fullres_for_sub16(self, rv: RasterView) -> Tuple[Optional[gdal.Dataset], Tuple[float, float]]:
+        full_path = guess_fullres_from_sub16_path(rv.path)
+        if full_path is None:
+            return None, (1.0, 1.0)
+        ds = gdal.Open(str(full_path), gdal.GA_ReadOnly)
+        if ds is None:
+            return None, (1.0, 1.0)
+        fw, fh = int(ds.RasterXSize), int(ds.RasterYSize)
+        if fw <= rv.width or fh <= rv.height:
+            return None, (1.0, 1.0)
+        sx = float(fw) / float(rv.width)
+        sy = float(fh) / float(rv.height)
+        # Require meaningful upsampling.
+        if sx < 1.2 or sy < 1.2:
+            return None, (1.0, 1.0)
+        self._ensure_overviews(full_path)
+        # Reopen after overview build to ensure fresh handles.
+        ds = gdal.Open(str(full_path), gdal.GA_ReadOnly)
+        if ds is None:
+            return None, (1.0, 1.0)
+        return ds, (sx, sy)
+
+    def _ensure_overviews(self, raster_path: Path) -> None:
+        try:
+            ds = gdal.Open(str(raster_path), gdal.GA_ReadOnly)
+            if ds is None:
+                return
+            b = ds.GetRasterBand(1)
+            if b is None:
+                return
+            if int(b.GetOverviewCount()) > 0:
+                return
+            ds = None
+            _log_info(f"Building external .ovr pyramids for {raster_path.name} (first run only)...")
+            cmd = [
+                "gdaladdo",
+                "-ro",  # force external overview file (.ovr)
+                "-r",
+                "average",
+                "--config",
+                "COMPRESS_OVERVIEW",
+                "DEFLATE",
+                "--config",
+                "BIGTIFF_OVERVIEW",
+                "IF_SAFER",
+                "--config",
+                "GDAL_NUM_THREADS",
+                "ALL_CPUS",
+                str(raster_path),
+                "2",
+                "4",
+                "8",
+                "16",
+                "32",
+                "64",
+                "128",
+            ]
+            cp = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if cp.returncode != 0:
+                _log_warn(f"gdaladdo failed for {raster_path.name}: {cp.stderr.strip() or cp.stdout.strip()}")
+                return
+            ovr = Path(str(raster_path) + ".ovr")
+            if ovr.is_file():
+                _log_ok(f"External overview build complete: {ovr.name}")
+            else:
+                _log_warn(f"Overview command finished but .ovr not found for {raster_path.name}.")
+        except Exception as exc:
+            _log_warn(f"Overview build failed for {raster_path.name}: {exc}")
+
+    def _read_window_display_from_ds(
+        self,
+        ds: gdal.Dataset,
+        c0: int,
+        r0: int,
+        win_w: int,
+        win_h: int,
+        out_w: int,
+        out_h: int,
+    ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        band_count = int(ds.RasterCount)
+        if band_count >= 3:
+            chans: List[np.ndarray] = []
+            valid = np.zeros((out_h, out_w), dtype=bool)
+            for i in [1, 2, 3]:
+                b = ds.GetRasterBand(i)
+                a = b.ReadAsArray(c0, r0, win_w, win_h, out_w, out_h)
+                if a is None:
+                    raise RuntimeError("Failed reading raster window.")
+                nod = b.GetNoDataValue()
+                valid |= _valid_mask(a, nod)
+                chans.append(_pct_stretch(a, nod, 2.0, 98.0))
+            return np.dstack(chans), valid.astype(np.float32)
+        b = ds.GetRasterBand(1)
+        a = b.ReadAsArray(c0, r0, win_w, win_h, out_w, out_h)
+        if a is None:
+            raise RuntimeError("Failed reading raster window.")
+        nod = b.GetNoDataValue()
+        return _pct_stretch(a, nod, 2.0, 98.0), _valid_mask(a, nod).astype(np.float32)
+
+    def _refresh_axis_image(self, ax, rv: RasterView, artist, *, force: bool = False) -> None:
+        # Keep a static image surface for stable wheel zoom/pan behavior.
+        return
+
+    def _refresh_visible_images(self, *, force: bool = False) -> None:
+        return
+
+    def _schedule_refresh_images(self, *, delay_ms: Optional[int] = None) -> None:
+        return
+
+    def _apply_viewport_norm(self, ax, vp: Tuple[float, float, float, float]) -> None:
+        w, h = self.axis_bounds[ax]
+        nx0, nx1, ny0, ny1 = vp
+        tx0, tx1 = nx0 * float(w), nx1 * float(w)
+        ty_low, ty_high = ny0 * float(h), ny1 * float(h)
+        (tx0, tx1), (ty0, ty1) = self._clamp_view(ax, (tx0, tx1), (ty_high, ty_low))
+        ax.set_xlim(tx0, tx1)
+        ax.set_ylim(ty0, ty1)
+
+    def _sync_linked_views(self, src_ax) -> None:
+        if not self.linked_views:
+            return
+        if src_ax not in self.axis_bounds:
+            return
+        vp = self._viewport_norm(src_ax)
+        for ax in (self.ax1, self.ax2, self.axr):
+            if ax is src_ax:
+                continue
+            self._apply_viewport_norm(ax, vp)
+
+    def _on_limits_changed(self, changed_ax) -> None:
+        if not self.linked_views:
+            return
+        if changed_ax not in self.axis_bounds:
+            return
+        if self._syncing_views:
+            return
+        self._syncing_views = True
+        try:
+            self._sync_linked_views(changed_ax)
+        finally:
+            self._syncing_views = False
+        # Do not refresh imagery here; this callback can fire many times per action.
+        # Refresh explicitly on wheel zoom and pan end.
+
     def _on_scroll(self, event) -> None:
         if event.inaxes not in self.axis_bounds:
             return
@@ -1448,14 +1793,46 @@ class PairPicker:
         ax = event.inaxes
         x0, x1 = ax.get_xlim()
         y0, y1 = ax.get_ylim()
-        scale = 1.0 / 1.2 if event.button == "up" else 1.2
+
+        # Robust zoom direction handling across backends/devices.
+        # Prefer numeric step when available; ignore horizontal/unknown scroll events.
+        step = getattr(event, "step", None)
+        direction: Optional[int] = None
+        try:
+            if step is not None:
+                s = float(step)
+                if s > 0:
+                    direction = +1
+                elif s < 0:
+                    direction = -1
+        except Exception:
+            direction = None
+
+        if direction is None:
+            b = str(getattr(event, "button", "")).lower()
+            if b in ("up", "4"):
+                direction = +1
+            elif b in ("down", "5"):
+                direction = -1
+            else:
+                # Ignore horizontal or unsupported wheel events (often 'left'/'right').
+                return
+
+        scale = (1.0 / 1.2) if direction > 0 else 1.2
         nx0 = event.xdata + (x0 - event.xdata) * scale
         nx1 = event.xdata + (x1 - event.xdata) * scale
         ny0 = event.ydata + (y0 - event.ydata) * scale
         ny1 = event.ydata + (y1 - event.ydata) * scale
         (nx0, nx1), (ny0, ny1) = self._clamp_view(ax, (nx0, nx1), (ny0, ny1))
-        ax.set_xlim(nx0, nx1)
-        ax.set_ylim(ny0, ny1)
+        self._syncing_views = True
+        try:
+            ax.set_xlim(nx0, nx1)
+            ax.set_ylim(ny0, ny1)
+            if self.linked_views:
+                self._sync_linked_views(ax)
+        finally:
+            self._syncing_views = False
+        self._schedule_refresh_images(delay_ms=80)
         self.fig.canvas.draw_idle()
 
     @staticmethod
@@ -1583,6 +1960,7 @@ class PairPicker:
     def _on_button_release(self, event) -> None:
         if self._is_middle_button(event.button):
             self.pan_state = None
+            self._schedule_refresh_images(delay_ms=40)
 
     def _on_motion(self, event) -> None:
         if self.pan_state is None:
@@ -1599,8 +1977,14 @@ class PairPicker:
         nx0, nx1 = x0 - dx, x1 - dx
         ny0, ny1 = y0 - dy, y1 - dy
         (nx0, nx1), (ny0, ny1) = self._clamp_view(ax0, (nx0, nx1), (ny0, ny1))
-        ax0.set_xlim(nx0, nx1)
-        ax0.set_ylim(ny0, ny1)
+        self._syncing_views = True
+        try:
+            ax0.set_xlim(nx0, nx1)
+            ax0.set_ylim(ny0, ny1)
+            if self.linked_views:
+                self._sync_linked_views(ax0)
+        finally:
+            self._syncing_views = False
         self.pan_state = (ax0, float(event.xdata), float(event.ydata))
         self.fig.canvas.draw_idle()
 
@@ -1638,6 +2022,9 @@ class PairPicker:
                         sx,
                         sy,
                     )
+                    if v is None:
+                        # Edge/no-data fallback: query local undulation directly via dem_geoid.
+                        v = self._geoid_undulation_via_dem_geoid(lon, lat)
                 else:
                     v = self._geoid_undulation_via_dem_geoid(lon, lat)
             else:
@@ -1645,20 +2032,24 @@ class PairPicker:
                 x_g, y_g = _tx(self.ct_wgs_to_geoid, lon, lat)
                 v = sample_raster_nearest(self.geoid.ds, self.geoid.gt, self.geoid.inv_gt, x_g, y_g)
             if v is None:
-                self._update_status("Geoid sample failed at selected map point; pick another map point.")
+                self._update_status(
+                    "Geoid sample failed at selected map point. Check geoid/dem_geoid paths or click a different map point."
+                )
                 return
             n_geoid = float(v)
 
         h_ell = float(h_msl + n_geoid)
+        col1_sub16, row1_sub16 = self._display_to_sub16_img1(self.pending_col1, self.pending_row1)
+        col2_sub16, row2_sub16 = self._display_to_sub16_img2(self.pending_col2, self.pending_row2)
         p = GCPPair(
             pid=int(self.next_id),
             lon=float(lon),
             lat=float(lat),
             h=float(h_ell),
-            col1=float(self.pending_col1),
-            row1=float(self.pending_row1),
-            col2=float(self.pending_col2),
-            row2=float(self.pending_row2),
+            col1=float(col1_sub16),
+            row1=float(row1_sub16),
+            col2=float(col2_sub16),
+            row2=float(row2_sub16),
         )
         self.points.append(p)
         self.points.sort(key=lambda q: q.pid)
@@ -1797,7 +2188,7 @@ class PairPicker:
 
 def infer_image_id(path: Path) -> str:
     stem = path.stem
-    for suf in ["_mosaic_sub16", "_mosaic", "_sub16", "_tile"]:
+    for suf in ["_mosaic_sub16", "_mosaic_sub8", "_mosaic", "_sub16", "_tile"]:
         if stem.endswith(suf):
             stem = stem[: -len(suf)]
             break
@@ -1987,16 +2378,25 @@ def _discover_pairs(
     mosaics_root: Path,
     pair_cfg_path: Path,
 ) -> Tuple[List[PairCandidate], str]:
+    def _sort_pairs(pairs: List[PairCandidate]) -> List[PairCandidate]:
+        def _key(p: PairCandidate):
+            k = _parse_image_key(p.img1)
+            if k is None:
+                return ("", 10**9, p.img1, p.img2)
+            prefix, _cam, frame = k
+            return (prefix, frame, p.img1, p.img2)
+        return sorted(pairs, key=_key)
+
     pairs_cfg = _discover_pairs_from_config(pair_cfg_path, mosaics_root, results_asp_root)
     if pairs_cfg:
         _log_ok(f"Using calculated pairs from {pair_cfg_path}")
-        return pairs_cfg, "config"
+        return _sort_pairs(pairs_cfg), "config"
     pairs_img = _discover_pairs_from_mosaics(mosaics_root, results_asp_root)
     if pairs_img:
-        return pairs_img, "mosaics"
+        return _sort_pairs(pairs_img), "mosaics"
     pairs_res = _discover_pairs_from_results(results_asp_root, mosaics_root)
     if pairs_res:
-        return pairs_res, "results"
+        return _sort_pairs(pairs_res), "results"
     return [], "none"
 
 
@@ -2023,34 +2423,104 @@ def _extract_orbit(img_id: str) -> Optional[tuple[str, str]]:
     return m.group(1), m.group(2)
 
 
-def _pair_basemap_exists(basemaps_dir: Path, img1: str, img2: str) -> bool:
+def _pair_dem_name_from_images(img1: str, img2: str) -> Optional[str]:
+    o1 = _extract_orbit(img1)
+    o2 = _extract_orbit(img2)
+    if not o1 or not o2:
+        return None
+    if o1[0] != o2[0]:
+        return None
+    return f"pair_{o1[0]}_{o1[1]}_{o2[1]}"
+
+
+def _pick_pair_dem(dem_root: Path, img1: str, img2: str) -> Optional[Path]:
+    dem_name = _pair_dem_name_from_images(img1, img2)
+    if not dem_name:
+        return None
+    cand = dem_root / "pairs_dem" / dem_name / f"{dem_name}_dem.tif"
+    return cand if cand.is_file() else None
+
+
+def _find_pair_basemap_rasters(basemaps_dir: Path, img1: str, img2: str) -> List[Path]:
     if not basemaps_dir.is_dir():
-        return False
+        return []
+    rasters = _find_local_basemap_rasters(basemaps_dir)
+    if not rasters:
+        return []
 
     o1 = _extract_orbit(img1)
     o2 = _extract_orbit(img2)
-    tokens: List[str] = [img1.lower(), img2.lower()]
+    pair_tokens: List[str] = [img1.lower(), img2.lower(), f"{img1}_{img2}".lower(), f"{img2}_{img1}".lower()]
     if o1 and o2 and o1[0] == o2[0]:
         common = o1[0].lower()
-        fwd = f"pair_{common}_{o1[1]}_{o2[1]}".lower()
-        rev = f"pair_{common}_{o2[1]}_{o1[1]}".lower()
-        tokens.extend([fwd, rev])
+        pair_tokens.extend(
+            [
+                f"pair_{common}_{o1[1]}_{o2[1]}".lower(),
+                f"pair_{common}_{o2[1]}_{o1[1]}".lower(),
+                f"{o1[1]}_{o2[1]}".lower(),
+                f"{o2[1]}_{o1[1]}".lower(),
+            ]
+        )
 
-    rasters = [p for p in basemaps_dir.rglob("*") if p.is_file() and p.suffix.lower() in {".tif", ".tiff", ".jp2", ".ecw", ".vrt"}]
+    scored: List[Tuple[int, Path]] = []
     for p in rasters:
         name = p.name.lower()
-        if any(tok in name for tok in tokens):
-            return True
-    return False
+        stem = p.stem.lower()
+        score = 0
+        if img1.lower() in name and img2.lower() in name:
+            score += 100
+        if any(tok in name for tok in pair_tokens):
+            score += 40
+        if o1 and o2 and o1[1].lower() in stem and o2[1].lower() in stem:
+            score += 30
+        if o1 and o2 and o1[0].lower() in stem:
+            score += 10
+        if score > 0:
+            # Prefer ECW when tied, then shorter names.
+            ext_bonus = 5 if p.suffix.lower() == ".ecw" else 0
+            scored.append((score + ext_bonus, p))
+
+    scored.sort(key=lambda x: (-x[0], len(x[1].name), str(x[1]).lower()))
+    if not scored:
+        return []
+
+    top_score = scored[0][0]
+    selected = [p for s, p in scored if s >= max(1, top_score - 10)]
+    return selected
 
 
-def _choose_pair(pairs: List[PairCandidate], pre_message: Optional[str] = None) -> PairCandidate:
+def _pair_basemap_exists(basemaps_dir: Path, img1: str, img2: str) -> bool:
+    return len(_find_pair_basemap_rasters(basemaps_dir, img1, img2)) > 0
+
+
+def _choose_pair(
+    pairs: List[PairCandidate],
+    pre_message: Optional[str] = None,
+    gcp_dir: Optional[Path] = None,
+) -> PairCandidate:
+    def _gcp_points_for_pair(pair: PairCandidate) -> int:
+        if gcp_dir is None:
+            return 0
+        csv1 = gcp_dir / f"{pair.img1}.csv"
+        csv2 = gcp_dir / f"{pair.img2}.csv"
+        if not csv1.is_file() or not csv2.is_file():
+            return 0
+        try:
+            return len(load_pair_points(csv1, csv2))
+        except Exception:
+            return 0
+
     _header("Available Pairs")
     if pre_message:
         print(_paint(pre_message, _YELLOW, bold=True))
     _log_info(f"Detected {len(pairs)} candidate pair(s).")
     for i, p in enumerate(pairs, start=1):
-        print(f"  {_paint(str(i) + '.', _MAGENTA, bold=True)} {p.name}")
+        gcp_n = _gcp_points_for_pair(p)
+        if gcp_n > 0:
+            extra = _paint(f"  [GCP file found with {gcp_n} points]", _GREEN, bold=True)
+        else:
+            extra = ""
+        print(f"  {_paint(str(i) + '.', _MAGENTA, bold=True)} {p.name}{extra}")
 
     while True:
         raw = input(_paint("\nSelect pair number: ", _CYAN, bold=True)).strip()
@@ -2079,15 +2549,20 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--geoid-raster", default=str(DEFAULT_GEOID), help="Geoid undulation raster for MSL->ellipsoid conversion.")
     ap.add_argument("--dem-geoid-bin", default=str(DEFAULT_DEM_GEOID_BIN), help="Path to ASP dem_geoid binary (used for packed ASP geoid JP2 decoding).")
     ap.add_argument("--dem-is-ellipsoid", action="store_true", help="Skip geoid addition if DEM heights are already ellipsoidal.")
-    ap.add_argument("--esri-basemap", action="store_true", help="Force ESRI World Imagery basemap (skip local basemap search).")
+    ap.add_argument("--esri-basemap", action="store_true", default=True, help="Use ESRI World Imagery basemap (default: True). Overridden by --ref-raster.")
     ap.add_argument("--esri-url", default=DEFAULT_ESRI_WMTS, help="WMTS capabilities URL for ESRI World Imagery.")
     ap.add_argument("--esri-wms-url", default=None, help=argparse.SUPPRESS)  # Backward-compatible alias.
     ap.add_argument("--img1-id", default=None, help="Image 1 ID for output CSV naming.")
     ap.add_argument("--img2-id", default=None, help="Image 2 ID for output CSV naming.")
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR), help="Output directory for per-image CSV GCP files.")
-    ap.add_argument("--max-display-px", type=int, default=2200, help="Max display size for longest image side (img1/img2).")
+    ap.add_argument(
+        "--max-display-px",
+        type=int,
+        default=12000,
+        help="Max initial display size for longest image side (img1/img2). Use 0 for native resolution.",
+    )
     ap.add_argument("--ref-max-display-px", type=int, default=4200, help="Max display size for reference/DEM rasters.")
-    ap.add_argument("--esri-max-fetch-px", type=int, default=5000, help="Cap on local/ESRI basemap fetch longest side in pixels (default: 5000).")
+    ap.add_argument("--esri-max-fetch-px", type=int, default=20000, help="Cap on local/ESRI basemap fetch longest side in pixels (default: 20000).")
     ap.add_argument("--start-id", type=int, default=None, help="Manual starting GCP id (default: continue from existing).")
     ap.add_argument("--fig-width", type=float, default=16.0, help="Figure width in inches (legacy fallback, default: 16).")
     ap.add_argument("--fig-height", type=float, default=8.0, help="Figure height in inches (legacy fallback, default: 8).")
@@ -2109,6 +2584,12 @@ def main() -> int:
             "or install matplotlib in your current environment."
         ) from exc
 
+    warnings.filterwarnings(
+        "ignore",
+        message=r"Ignoring fixed .* to fulfill fixed data aspect with adjustable data limits\.",
+        category=UserWarning,
+    )
+
     gdal.UseExceptions()
     args = parse_args()
     _header("GCP Picker-v1.0", color=_GREEN)
@@ -2127,7 +2608,6 @@ def main() -> int:
         mosaics_root = (repo_root / AUTO_MOSAICS_DIR).resolve()
         dem_root = (repo_root / AUTO_DEM_DIR).resolve()
         pair_cfg_path = Path(args.pair_config).resolve()
-        basemaps_auto = Path(args.basemaps_dir).resolve()
 
         pairs, pair_source = _discover_pairs(results_asp_root, mosaics_root, pair_cfg_path)
         if not pairs:
@@ -2153,25 +2633,29 @@ def main() -> int:
                     "[WARN] No calculated pairs (data/aux_files/pair_config.yaml) found. "
                     "Detecting candidate pairs from available  images."
                 )
-            selected = _choose_pair(pairs, pre_message=pre_message)
+            selected = _choose_pair(
+                pairs,
+                pre_message=pre_message,
+                gcp_dir=Path(args.out_dir).resolve(),
+            )
 
-        dem_src = _pick_source_dem(dem_root)
-        if dem_src is None:
-            raise RuntimeError(f"No source DEM .tif found in {dem_root}")
-        _log_ok(f"Using DEM: {dem_src.name}")
-
-        has_pair_basemap = _pair_basemap_exists(basemaps_auto, selected.img1, selected.img2)
-        if not has_pair_basemap:
-            _log_warn("Please place a 10m resolution image in /home/developer/KH_Sat_Imgery_Processing/data/Basemaps")
-            args.esri_basemap = True
+        pair_dem = _pick_pair_dem(dem_root, selected.img1, selected.img2)
+        if pair_dem is not None:
+            dem_src = pair_dem
+            _log_ok(f"Using pair DEM: {dem_src.name}")
         else:
-            _log_ok(f"Pair basemap found in {basemaps_auto}")
+            dem_src = _pick_source_dem(dem_root)
+            if dem_src is None:
+                raise RuntimeError(f"No source DEM .tif found in {dem_root}")
+            _log_warn(f"Pair DEM not found. Using source DEM: {dem_src.name}")
+
+        # ESRI WorldImagery is the default basemap — no local search needed.
 
         args.img1 = str(selected.img1_sub16)
         args.img2 = str(selected.img2_sub16)
         selected_ref = selected.ref_raster if (selected.ref_raster is not None and selected.ref_raster.is_file()) else None
         if selected_ref is None:
-            _log_warn("Pair DEM reference not found in ASP outputs. Using source DEM as reference raster.")
+            _log_warn("Pair DEM reference not found in ASP outputs. Using pair/source DEM as reference raster.")
             selected_ref = dem_src
         args.ref_raster = str(selected_ref)
         args.dem_raster = str(dem_src)
@@ -2182,11 +2666,7 @@ def main() -> int:
         print(f"{_paint('Image 2', _CYAN, bold=True)}: {args.img2}")
         print(f"{_paint('Reference raster', _CYAN, bold=True)}: {args.ref_raster}")
         print(f"{_paint('DEM raster', _CYAN, bold=True)}: {args.dem_raster}")
-        print(f"{_paint('Basemaps dir', _CYAN, bold=True)}: {basemaps_auto}")
-        print(
-            f"{_paint('Pair basemap', _CYAN, bold=True)}: "
-            f"{_paint('yes', _GREEN, bold=True) if has_pair_basemap else _paint('no (ESRI fallback)', _YELLOW, bold=True)}"
-        )
+        print(f"{_paint('Basemap', _CYAN, bold=True)}: {_paint('ESRI WorldImagery', _GREEN, bold=True)}")
 
         if args.dry_run:
             _header("Dry Run")
@@ -2194,18 +2674,17 @@ def main() -> int:
             cmd = (
                 f"python {script_name} --img1 \"{args.img1}\" --img2 \"{args.img2}\" "
                 f"--ref-raster \"{args.ref_raster}\" --dem-raster \"{args.dem_raster}\" "
-                f"--out-dir \"{args.out_dir}\" --basemaps-dir \"{args.basemaps_dir}\""
+                f"--out-dir \"{args.out_dir}\" --esri-basemap"
             )
-            if args.esri_basemap:
-                cmd += " --esri-basemap"
             print(cmd)
             return 0
 
-    img1_path = Path(args.img1).resolve()
-    img2_path = Path(args.img2).resolve()
+    img1_input_path = Path(args.img1).resolve()
+    img2_input_path = Path(args.img2).resolve()
+    img1_path = ensure_sub4_from_sub16(img1_input_path)
+    img2_path = ensure_sub4_from_sub16(img2_input_path)
     ref_path = Path(args.ref_raster).resolve()
     dem_path = Path(args.dem_raster).resolve()
-    basemaps_dir = Path(args.basemaps_dir).resolve()
     geoid_path = Path(args.geoid_raster).resolve()
     dem_geoid_bin = Path(args.dem_geoid_bin).resolve()
     out_dir = Path(args.out_dir).resolve()
@@ -2222,13 +2701,17 @@ def main() -> int:
         print(f"{_paint('Image 2', _CYAN, bold=True)}: {img2_path}")
         print(f"{_paint('Reference raster', _CYAN, bold=True)}: {ref_path}")
         print(f"{_paint('DEM raster', _CYAN, bold=True)}: {dem_path}")
-        print(f"{_paint('Basemaps dir', _CYAN, bold=True)}: {basemaps_dir}")
         print(f"{_paint('Geoid raster', _CYAN, bold=True)}: {geoid_path}")
         print(f"{_paint('Output dir', _CYAN, bold=True)}: {out_dir}")
         return 0
 
-    img1_id = (args.img1_id or "").strip() or infer_image_id(img1_path)
-    img2_id = (args.img2_id or "").strip() or infer_image_id(img2_path)
+    if img1_path != img1_input_path:
+        _log_info(f"Image 1 targeting raster: {img1_path.name} (derived from {img1_input_path.name})")
+    if img2_path != img2_input_path:
+        _log_info(f"Image 2 targeting raster: {img2_path.name} (derived from {img2_input_path.name})")
+
+    img1_id = (args.img1_id or "").strip() or infer_image_id(img1_input_path)
+    img2_id = (args.img2_id or "").strip() or infer_image_id(img2_input_path)
     csv1 = out_dir / f"{img1_id}.csv"
     csv2 = out_dir / f"{img2_id}.csv"
 
@@ -2237,7 +2720,7 @@ def main() -> int:
         _log_info(f"image2: {img2_path}")
         _log_info(f"reference: {ref_path}")
         _log_info(f"DEM (MSL): {dem_path}")
-        _log_info(f"basemaps dir: {basemaps_dir}")
+        _log_info(f"basemap: ESRI WorldImagery (default)")
         if args.dem_is_ellipsoid:
             _log_info("DEM already ellipsoidal: geoid correction disabled")
         else:
@@ -2252,11 +2735,58 @@ def main() -> int:
             _log_info(f"geoid: {geoid_path}")
             _log_info(f"dem_geoid bin: {dem_geoid_bin}")
 
-    img1 = open_raster_for_view(img1_path, max_display_px=args.max_display_px)
-    img2 = open_raster_for_view(img2_path, max_display_px=args.max_display_px)
+    prep_total = 8
+    prep_step = 0
+
+    def prep(msg: str) -> None:
+        nonlocal prep_step
+        prep_step += 1
+        _log_info(f"[prep {prep_step}/{prep_total}] {msg}")
+
+    image_display_px = int(args.max_display_px)
+    if image_display_px > 0:
+        image_display_px = max(image_display_px, 8000)
+    prep("Loading Image 1 raster...")
+    img1 = open_raster_for_view(img1_path, max_display_px=image_display_px)
+    prep("Loading Image 2 raster...")
+    img2 = open_raster_for_view(img2_path, max_display_px=image_display_px)
+    img1_to_sub16_scale = (1.0, 1.0)
+    img2_to_sub16_scale = (1.0, 1.0)
+    if img1_path != img1_input_path:
+        try:
+            ds_i1 = gdal.Open(str(img1_input_path), gdal.GA_ReadOnly)
+            if ds_i1 is not None and img1.width > 0 and img1.height > 0:
+                img1_to_sub16_scale = (
+                    float(ds_i1.RasterXSize) / float(img1.width),
+                    float(ds_i1.RasterYSize) / float(img1.height),
+                )
+        except Exception:
+            img1_to_sub16_scale = (1.0, 1.0)
+    if img2_path != img2_input_path:
+        try:
+            ds_i2 = gdal.Open(str(img2_input_path), gdal.GA_ReadOnly)
+            if ds_i2 is not None and img2.width > 0 and img2.height > 0:
+                img2_to_sub16_scale = (
+                    float(ds_i2.RasterXSize) / float(img2.width),
+                    float(ds_i2.RasterYSize) / float(img2.height),
+                )
+        except Exception:
+            img2_to_sub16_scale = (1.0, 1.0)
+    _log_info(
+        "Display->sub16 coordinate scale "
+        f"(img1={img1_to_sub16_scale[0]:.6f},{img1_to_sub16_scale[1]:.6f} "
+        f"img2={img2_to_sub16_scale[0]:.6f},{img2_to_sub16_scale[1]:.6f})"
+    )
+    prep("Loading reference raster...")
     ref = open_raster_for_view(ref_path, max_display_px=args.ref_max_display_px)
+    prep("Loading DEM raster...")
     dem = open_raster_for_view(dem_path, max_display_px=min(args.ref_max_display_px, 8000))
-    geoid = None if args.dem_is_ellipsoid else open_raster_for_view(geoid_path, max_display_px=1500)
+    if args.dem_is_ellipsoid:
+        prep("DEM already ellipsoidal: skipping geoid raster load.")
+        geoid = None
+    else:
+        prep("Loading geoid raster...")
+        geoid = open_raster_for_view(geoid_path, max_display_px=1500)
     map_view = ref
     ref_display_override: Optional[np.ndarray] = None
     # Basemap rendering should follow reference/DEM extent resolution, not strip image height.
@@ -2269,20 +2799,7 @@ def main() -> int:
         fetch_h = max(1, int(round(fetch_h * s)))
     _log_info(f"reference render target: {fetch_w}x{fetch_h}")
 
-    if not args.esri_basemap:
-        local_vrt = _prepare_local_basemap_vrt(basemaps_dir)
-        if local_vrt is not None:
-            _log_info(f"local basemap found: {local_vrt}")
-            _log_info("local basemap overviews prepared (if missing).")
-            _log_info(f"rendering local basemap for DEM extent at ~sub16 resolution ({fetch_w}x{fetch_h})...")
-            ref_display_override = fetch_local_basemap_for_raster(dem, local_vrt, out_w=fetch_w, out_h=fetch_h)
-            if ref_display_override is not None:
-                map_view = dem
-                _log_info("local basemap loaded")
-            else:
-                _log_warn("local basemap found but could not be rendered for DEM extent; trying ESRI fallback")
-        else:
-            _log_warn("no local basemap found; trying ESRI fallback")
+    prep("Preparing reference basemap layer...")
 
     if ref_display_override is None:
         esri_url = (args.esri_wms_url or args.esri_url or "").strip()
@@ -2293,7 +2810,7 @@ def main() -> int:
             fixed = esri_url.replace("MapSever", "MapServer")
             _log_warn("corrected ESRI URL typo: MapSever -> MapServer")
             esri_url = fixed
-        _log_info(f"fetching ESRI World Imagery basemap for DEM extent at ~sub16 resolution ({fetch_w}x{fetch_h})...")
+        _log_info(f"fetching ESRI World Imagery basemap for DEM extent ({fetch_w}x{fetch_h})...")
         ref_display_override = fetch_esri_basemap_for_raster(dem, out_w=fetch_w, out_h=fetch_h, service_url=esri_url)
         if ref_display_override is None:
             _log_warn("failed to load ESRI basemap; falling back to reference raster display")
@@ -2302,12 +2819,14 @@ def main() -> int:
             map_view = dem
             _log_info("ESRI basemap loaded")
 
+    prep("Loading existing GCP CSV points (if any)...")
     points = load_pair_points(csv1, csv2)
     if points:
         _log_info(f"loaded existing paired points: {len(points)}")
     else:
         _log_info("no existing paired points found, starting fresh")
 
+    prep("Initializing interactive picker and precomputations...")
     picker = PairPicker(
         img1=img1,
         img2=img2,
@@ -2327,17 +2846,27 @@ def main() -> int:
         window_height_px=args.window_height_px,
         dem_geoid_bin=dem_geoid_bin,
         ref_display_override=ref_display_override,
+        img1_to_sub16_scale=img1_to_sub16_scale,
+        img2_to_sub16_scale=img2_to_sub16_scale,
     )
     if picker.geoid is not None and picker.geoid_use_dem_geoid:
         if picker.precomputed_geoid_ready:
             _log_info("geoid uses packed ASP JP2 encoding; precomputed undulation cache is ready (fast click sampling)")
         else:
             _log_warn("geoid uses packed ASP JP2 encoding; precompute unavailable, using slower per-click dem_geoid fallback")
+    prep("Opening GUI...")
     picker.run()
 
     # Final save on normal close, too.
     save_pair_points(csv1, csv2, picker.points)
-    _log_info(f"saved {len(picker.points)} points")
+    if picker.points:
+        _log_info(f"saved {len(picker.points)} points")
+    else:
+        removed = cleanup_empty_pair_csvs(csv1, csv2)
+        if removed > 0:
+            _log_warn("no points saved; removed empty output CSV files")
+        else:
+            _log_warn("no points saved")
     return 0
 
 

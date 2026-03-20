@@ -1,47 +1,19 @@
 #!/usr/bin/env python3
-"""
-Stage D1 — Automated Planimetric Accuracy Validation
-
-Compares a produced orthoimage (e.g. NITF/RPC-based ortho, mapprojected raster)
-against a ground-truth basemap using grid-based phase cross-correlation.
-
-Strategy:
-  1. Reproject/resample both rasters to a common CRS + resolution (basemap native).
-  2. Divide the overlap region into tiles (e.g. 512×512 px).
-  3. For each tile, compute normalised phase cross-correlation to get sub-pixel
-     (dx, dy) displacement between the two images.
-  4. Filter outliers (correlation peak below threshold, displacement > physical limit).
-  5. Compute statistics: RMSE_x, RMSE_y, RMSE_total, CE90, mean shift vector.
-  6. Produce outputs:
-       - Markdown accuracy report
-       - Displacement vector CSV (per-tile)
-       - Spatial error heatmap (GeoTIFF)
-
-Dependencies: numpy, scipy, GDAL (osgeo).  No OpenCV required.
-
-Usage:
-  python stage_d1_ortho_validation.py \
-      --ortho path/to/ortho.tif \
-      --basemap path/to/basemap.tif \
-      --out-dir path/to/validation_output \
-      [--tile-size 512] [--min-correlation 0.3] [--max-shift-m 200]
-"""
-
 from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
-import os
-import subprocess
+import re
 import sys
-import textwrap
-import time
-from dataclasses import dataclass, field
+import zipfile
+from dataclasses import dataclass, asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
+import cv2
 import numpy as np
 from osgeo import gdal, ogr, osr
 
@@ -49,15 +21,13 @@ gdal.UseExceptions()
 ogr.UseExceptions()
 osr.UseExceptions()
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_RESULTS_ASP_ROOT = REPO_ROOT / "results_kh_derivatives" / "results_ASP"
-DEFAULT_BASEMAPS_DIR = REPO_ROOT / "data" / "Basemaps"
-DEFAULT_OUTPUT_ROOT = REPO_ROOT / "results_kh_derivatives" / "results_ortho_validation"
-
-
-# ---------------------------------------------------------------------------
-# Logging helpers (project standard)
-# ---------------------------------------------------------------------------
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_ORTHOS_DIR = Path('/mnt/d/Work/KH9_BaseMaps_GR/Orthos')
+# Supported raster extensions for basemap / ortho discovery.
+BASEMAP_EXTS = {'.tif', '.tiff', '.jp2', '.ecw', '.vrt', '.img'}
+DEFAULT_OUT_DIR = Path('/mnt/d/Work/KH9_BaseMaps_GR/kh_refined_ortho_QC')
+DEFAULT_ESRI_WMTS = 'https://services.arcgisonline.com/arcgis/rest/services/World_Imagery/MapServer/WMTS/1.0.0/WMTSCapabilities.xml'
+AOI_NO_OVERLAP_MSG = 'NO SPATIAL OVERLAP BETWEEN AOI AND ORTHO. PLEASE CHECK AOI'
 
 CLR_RESET = "\033[0m"
 CLR_BLUE = "\033[1;34m"
@@ -68,11 +38,11 @@ CLR_RED = "\033[1;31m"
 
 
 def _ts() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
 
 def _section(title: str) -> None:
-    bar = "=" * max(24, len(title) + 4)
+    bar = '=' * max(24, len(title) + 4)
     print(f"\n{CLR_CYAN}{bar}{CLR_RESET}")
     print(f"{CLR_CYAN}{title}{CLR_RESET}")
     print(f"{CLR_CYAN}{bar}{CLR_RESET}")
@@ -94,1164 +64,1303 @@ def _err(msg: str) -> None:
     print(f"{CLR_RED}[{_ts()}] ERROR {msg}{CLR_RESET}", file=sys.stderr)
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 def ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
-def _split_pair_name(pair_name: str) -> Tuple[str, str]:
-    pair = pair_name.strip()
-    if not pair or "_" not in pair:
-        raise RuntimeError(f"Invalid pair name: {pair_name}")
-    img1, img2 = pair.split("_", 1)
-    if not img1 or not img2:
-        raise RuntimeError(f"Invalid pair name: {pair_name}")
-    return img1, img2
+def srs_from_epsg(epsg: int) -> osr.SpatialReference:
+    s = osr.SpatialReference()
+    s.ImportFromEPSG(int(epsg))
+    try:
+        s.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    except Exception:
+        pass
+    return s
 
 
-def _extract_orbit(img_id: str) -> Optional[Tuple[str, str]]:
-    import re
-
-    m = re.match(r"^(.*?)([FA]\d{3})$", img_id)
-    if not m:
+def srs_from_wkt(wkt: str) -> Optional[osr.SpatialReference]:
+    if not wkt or not wkt.strip():
         return None
-    return m.group(1), m.group(2)
+    s = osr.SpatialReference()
+    s.ImportFromWkt(wkt)
+    try:
+        s.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    except Exception:
+        pass
+    return s
 
 
-def _find_pair_basemap_candidates(basemaps_dir: Path, img1: str, img2: str) -> List[Path]:
-    if not basemaps_dir.is_dir():
-        return []
-    exts = {".tif", ".tiff", ".jp2", ".ecw", ".vrt"}
-    rasters = [p for p in basemaps_dir.rglob("*") if p.is_file() and p.suffix.lower() in exts]
-
-    o1 = _extract_orbit(img1)
-    o2 = _extract_orbit(img2)
-    tokens: List[str] = [img1.lower(), img2.lower()]
-    if o1 and o2 and o1[0] == o2[0]:
-        common = o1[0].lower()
-        tokens.extend(
-            [
-                f"pair_{common}_{o1[1]}_{o2[1]}".lower(),
-                f"pair_{common}_{o2[1]}_{o1[1]}".lower(),
-            ]
-        )
-
-    matches = [p for p in rasters if any(tok in p.name.lower() for tok in tokens)]
-
-    def _rank(path: Path) -> Tuple[int, str]:
-        suf = path.suffix.lower()
-        if suf == ".ecw":
-            pr = 0
-        elif suf in {".tif", ".tiff"}:
-            pr = 1
-        elif suf == ".jp2":
-            pr = 2
-        elif suf == ".vrt":
-            pr = 3
-        else:
-            pr = 4
-        return (pr, str(path).lower())
-
-    return sorted(matches, key=_rank)
-
-
-def resolve_inputs(
-    ortho_arg: Optional[str],
-    basemap_arg: Optional[str],
-    out_dir_arg: Optional[str],
-    pair_arg: Optional[str],
-    image_id_arg: Optional[str],
-    results_asp_root: Path,
-    basemaps_dir: Path,
-    out_root: Path,
-) -> Tuple[Path, Path, Path]:
-    if ortho_arg and basemap_arg:
-        ortho_path = Path(ortho_arg).resolve()
-        basemap_path = Path(basemap_arg).resolve()
-        out_dir = Path(out_dir_arg).resolve() if out_dir_arg else out_root / "manual"
-        return ortho_path, basemap_path, out_dir
-
-    if not pair_arg:
-        raise RuntimeError(
-            "Provide either (--ortho and --basemap) or --pair for auto resolution."
-        )
-
-    img1, img2 = _split_pair_name(pair_arg)
-    image_id = (image_id_arg or img1).strip()
-    if image_id not in {img1, img2}:
-        raise RuntimeError(
-            f"--image-id {image_id} is not in pair {pair_arg}. Expected one of: {img1}, {img2}"
-        )
-
-    pair_dir = results_asp_root / pair_arg
-    if not pair_dir.is_dir():
-        raise RuntimeError(f"Pair directory not found: {pair_dir}")
-
-    ortho_path = pair_dir / "val3" / f"{image_id}.map_pass3.tif"
-    if not ortho_path.is_file():
-        raise RuntimeError(f"Pass3 ortho not found for {image_id}: {ortho_path}")
-
-    if basemap_arg:
-        basemap_path = Path(basemap_arg).resolve()
-    else:
-        cands = _find_pair_basemap_candidates(basemaps_dir, img1, img2)
-        if cands:
-            basemap_path = cands[0].resolve()
-        else:
-            fallback = basemaps_dir / ".gcp_picker_cache" / "local_basemap.vrt"
-            if fallback.is_file():
-                basemap_path = fallback.resolve()
-            else:
-                raise RuntimeError(
-                    f"No pair basemap found in {basemaps_dir}. "
-                    "Please place a 10m resolution basemap there."
-                )
-
-    out_dir = (
-        Path(out_dir_arg).resolve()
-        if out_dir_arg
-        else (out_root / pair_arg / image_id / "pass3_validation")
-    )
-    return ortho_path, basemap_path, out_dir
-
-
-def _format_duration(seconds: float) -> str:
-    s = int(max(0, seconds))
-    h, rem = divmod(s, 3600)
-    m, sec = divmod(rem, 60)
-    if h:
-        return f"{h}h {m}m {sec}s"
-    if m:
-        return f"{m}m {sec}s"
-    return f"{seconds:.1f}s"
-
-
-@dataclass
-class RasterInfo:
-    path: Path
-    width: int
-    height: int
-    gt: Tuple[float, float, float, float, float, float]
-    srs_wkt: str
-    pixel_size_x: float
-    pixel_size_y: float
-    n_bands: int
-    dtype: int
-    nodata: Optional[float]
-
-
-def _set_traditional_axis(srs: Optional[osr.SpatialReference]) -> None:
+def get_epsg_code(srs: Optional[osr.SpatialReference]) -> Optional[int]:
     if srs is None:
-        return
+        return None
+    out = srs.Clone()
+    try:
+        out.AutoIdentifyEPSG()
+    except Exception:
+        pass
+    for key in (None, 'PROJCS', 'GEOGCS'):
+        try:
+            v = out.GetAuthorityCode(key)
+            if v:
+                return int(v)
+        except Exception:
+            pass
+    # Fallback for ERDAS IMG BOUNDCRS cases where authority is dropped but
+    # projection is clearly EGSA87 / Greek Grid.
+    try:
+        n0 = (out.GetName() or '').upper()
+        n1 = (out.GetAttrValue('PROJCS') or '').upper()
+        n2 = (out.GetAttrValue('GEOGCS') or '').upper()
+        txt = f'{n0} {n1} {n2}'
+        if 'EGSA87' in txt or 'GREEK GRID' in txt:
+            return 2100
+    except Exception:
+        pass
+    return None
+
+
+def geom_from_raster_bounds(gt: Tuple[float, float, float, float, float, float], w: int, h: int) -> ogr.Geometry:
+    def px_to_xy(col: float, row: float) -> Tuple[float, float]:
+        x = gt[0] + col * gt[1] + row * gt[2]
+        y = gt[3] + col * gt[4] + row * gt[5]
+        return x, y
+
+    corners = [
+        px_to_xy(0, 0),
+        px_to_xy(w, 0),
+        px_to_xy(w, h),
+        px_to_xy(0, h),
+        px_to_xy(0, 0),
+    ]
+    ring = ogr.Geometry(ogr.wkbLinearRing)
+    for x, y in corners:
+        ring.AddPoint(float(x), float(y))
+    poly = ogr.Geometry(ogr.wkbPolygon)
+    poly.AddGeometry(ring)
+    return poly
+
+
+def transform_geom(geom: ogr.Geometry, src_srs: osr.SpatialReference, dst_srs: osr.SpatialReference) -> ogr.Geometry:
+    g = geom.Clone()
+    ct = osr.CoordinateTransformation(src_srs, dst_srs)
+    g.Transform(ct)
+    return g
+
+
+def load_aoi_union(path: Path, layer_name: Optional[str]) -> Tuple[ogr.Geometry, Optional[osr.SpatialReference], str]:
+    ds = ogr.Open(str(path), 0)
+    if ds is None:
+        raise RuntimeError(f'Failed to open AOI: {path}')
+    if layer_name:
+        lyr = ds.GetLayerByName(layer_name)
+    else:
+        lyr = ds.GetLayer(0)
+    if lyr is None:
+        raise RuntimeError(f'Failed to open AOI layer from {path}')
+
+    srs = lyr.GetSpatialRef()
+    g_union = None
+    count = 0
+    for feat in lyr:
+        g = feat.GetGeometryRef()
+        if g is None or g.IsEmpty():
+            continue
+        gg = g.Clone()
+        if not gg.IsValid():
+            gg = gg.Buffer(0)
+        if gg is None or gg.IsEmpty():
+            continue
+        g_union = gg if g_union is None else g_union.Union(gg)
+        count += 1
+
+    if g_union is None or g_union.IsEmpty():
+        raise RuntimeError(f'AOI has no valid geometry: {path}')
+
+    return g_union, srs, f'{Path(path).name}:{lyr.GetName()} ({count} feature(s))'
+
+
+def sample_valid_fraction(ds: gdal.Dataset, max_size: int) -> float:
+    w = ds.RasterXSize
+    h = ds.RasterYSize
+    if w <= 0 or h <= 0:
+        return 0.0
+
+    out_w = min(max_size, w)
+    out_h = min(max_size, h)
+    tmp = gdal.Translate(
+        '',
+        ds,
+        format='MEM',
+        width=out_w,
+        height=out_h,
+        resampleAlg='nearest',
+    )
+    if tmp is None:
+        return 0.0
+
+    n_bands = tmp.RasterCount
+    if n_bands <= 0:
+        return 0.0
+
+    alpha = None
+    for i in range(1, n_bands + 1):
+        b = tmp.GetRasterBand(i)
+        if b.GetColorInterpretation() == gdal.GCI_AlphaBand:
+            alpha = b
+            break
+
+    if alpha is not None:
+        arr = alpha.ReadAsArray()
+        if arr is None:
+            return 0.0
+        valid = np.count_nonzero(arr > 0)
+        return float(valid) / float(arr.size)
+
+    b1 = tmp.GetRasterBand(1)
+    arr = b1.ReadAsArray()
+    if arr is None:
+        return 0.0
+    nodata = b1.GetNoDataValue()
+    if nodata is None:
+        return 1.0
+    valid = np.count_nonzero(arr != nodata)
+    return float(valid) / float(arr.size)
+
+
+def _open_wmts_source(service_url: str) -> Optional[gdal.Dataset]:
+    url = service_url.strip()
+    if not url:
+        return None
+    attempts: List[Tuple[str, Optional[List[str]]]] = [
+        ("openex", ["LAYER=World_Imagery", "TILEMATRIXSET=default028mm", "STYLE=default"]),
+        ("openex", None),
+        ("open", None),
+    ]
+    for mode, oo in attempts:
+        try:
+            if mode == "openex":
+                ds = gdal.OpenEx(
+                    url,
+                    gdal.OF_RASTER,
+                    allowed_drivers=["WMTS"],
+                    open_options=oo,
+                )
+            else:
+                ds = gdal.Open(f"WMTS:{url}", gdal.GA_ReadOnly)
+        except Exception:
+            ds = None
+        if ds is None:
+            continue
+        if int(ds.RasterCount) == 0:
+            md = ds.GetMetadata("SUBDATASETS") or {}
+            names = [v for k, v in md.items() if k.endswith("_NAME")]
+            picked = None
+            for n in names:
+                if "world_imagery" in n.lower():
+                    picked = n
+                    break
+            if picked is None and names:
+                picked = names[0]
+            if picked:
+                try:
+                    sub = gdal.Open(picked, gdal.GA_ReadOnly)
+                except Exception:
+                    sub = None
+                if sub is not None and int(sub.RasterCount) >= 1:
+                    return sub
+            continue
+        return ds
+    return None
+
+
+def _open_basemap_dataset(basemap_path: Optional[Path], esri_url: Optional[str]) -> Tuple[Optional[gdal.Dataset], str]:
+    if basemap_path is not None:
+        ds = gdal.Open(str(basemap_path), gdal.GA_ReadOnly)
+        return ds, str(basemap_path)
+    if esri_url:
+        ds = _open_wmts_source(esri_url)
+        return ds, f'ESRI_World_Imagery_WMTS:{esri_url}'
+    return None, ''
+
+
+def validate_basemap(basemap_path: Optional[Path], esri_url: Optional[str]) -> Tuple[bool, str]:
+    """Check that a basemap source can be opened by GDAL and has valid geometry."""
+    if basemap_path is not None and not basemap_path.is_file():
+        return False, f'File does not exist: {basemap_path}'
+    ds, label = _open_basemap_dataset(basemap_path, esri_url)
+    if ds is None:
+        return False, f'GDAL cannot open basemap source: {label or "None"}'
+    if ds.RasterXSize <= 0 or ds.RasterYSize <= 0:
+        return False, f'Basemap has invalid dimensions: {ds.RasterXSize}x{ds.RasterYSize} ({label})'
+    gt = ds.GetGeoTransform(can_return_null=True)
+    if gt is None:
+        return False, 'Basemap has no geotransform.'
+    proj = ds.GetProjectionRef() or ''
+    srs = srs_from_wkt(proj)
+    if srs is None:
+        return False, 'Basemap has no CRS.'
+    if basemap_path is None:
+        # Web WMTS is a dynamic/global source; size is not meaningful for local QC.
+        return True, f'ESRI_World_Imagery_WMTS (dynamic source, EPSG:{get_epsg_code(srs) or "?"})'
+    name = basemap_path.name
+    return True, f'{name} ({ds.RasterXSize}x{ds.RasterYSize}, EPSG:{get_epsg_code(srs) or "?"})'
+
+
+def _band_data_and_valid_mask(ds: gdal.Dataset) -> Tuple[np.ndarray, np.ndarray]:
+    if ds.RasterCount < 1:
+        raise RuntimeError('Raster has no bands.')
+    b1 = ds.GetRasterBand(1)
+    arr = b1.ReadAsArray().astype(np.float32, copy=False)
+    if arr is None:
+        raise RuntimeError('Failed to read raster band.')
+
+    valid = np.isfinite(arr)
+    nodata = b1.GetNoDataValue()
+    if nodata is not None:
+        valid &= (arr != float(nodata))
+
+    # Prefer alpha if present.
+    alpha = None
+    for i in range(1, ds.RasterCount + 1):
+        b = ds.GetRasterBand(i)
+        if b.GetColorInterpretation() == gdal.GCI_AlphaBand:
+            alpha = b
+            break
+    if alpha is not None:
+        a = alpha.ReadAsArray()
+        if a is not None:
+            valid &= (a > 0)
+
+    return arr, valid
+
+
+def _akaze_match(
+    arr_o: np.ndarray,
+    arr_b: np.ndarray,
+    mask_o: np.ndarray,
+    mask_b: np.ndarray,
+    max_features: int = 10000,
+    ratio_thresh: float = 0.75,
+    ransac_reproj: float = 5.0,
+) -> List[Tuple[float, float, float, float]]:
+    """Detect AKAZE features and match between ortho and basemap.
+
+    Returns list of (x_ortho, y_ortho, x_base, y_base) in pixel coords
+    of the common-grid arrays, after RANSAC geometric filtering.
+    """
+    # Convert to uint8 for OpenCV.
+    def _to_u8(arr: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        a = arr.copy()
+        a[~mask] = np.nan
+        lo = float(np.nanpercentile(a[mask], 1)) if np.any(mask) else 0.0
+        hi = float(np.nanpercentile(a[mask], 99)) if np.any(mask) else 1.0
+        if hi - lo < 1e-6:
+            hi = lo + 1.0
+        a = np.clip((a - lo) / (hi - lo) * 255.0, 0, 255)
+        a[~mask] = 0
+        return a.astype(np.uint8)
+
+    img_o = _to_u8(arr_o, mask_o)
+    img_b = _to_u8(arr_b, mask_b)
+
+    # Mask: OpenCV expects 255=valid, 0=invalid.
+    cv_mask_o = (mask_o.astype(np.uint8)) * 255
+    cv_mask_b = (mask_b.astype(np.uint8)) * 255
+
+    # Erode masks slightly so keypoints aren't on nodata edges.
+    kernel = np.ones((5, 5), np.uint8)
+    cv_mask_o = cv2.erode(cv_mask_o, kernel)
+    cv_mask_b = cv2.erode(cv_mask_b, kernel)
+
+    akaze = cv2.AKAZE_create()
+    kp_o, desc_o = akaze.detectAndCompute(img_o, cv_mask_o)
+    kp_b, desc_b = akaze.detectAndCompute(img_b, cv_mask_b)
+
+    if desc_o is None or desc_b is None or len(kp_o) < 4 or len(kp_b) < 4:
+        return []
+
+    # Brute-force match with Hamming distance + Lowe's ratio test.
+    bf = cv2.BFMatcher(cv2.NORM_HAMMING)
+    raw_matches = bf.knnMatch(desc_o, desc_b, k=2)
+
+    good = []
+    for pair in raw_matches:
+        if len(pair) < 2:
+            continue
+        m, n = pair
+        if m.distance < ratio_thresh * n.distance:
+            good.append(m)
+
+    if len(good) < 4:
+        return []
+
+    pts_o = np.array([kp_o[m.queryIdx].pt for m in good], dtype=np.float64)
+    pts_b = np.array([kp_b[m.trainIdx].pt for m in good], dtype=np.float64)
+
+    # RANSAC geometric filter (affine model — handles local rotation/scale).
+    _, inlier_mask = cv2.estimateAffinePartial2D(
+        pts_o, pts_b, method=cv2.RANSAC, ransacReprojThreshold=ransac_reproj,
+    )
+    if inlier_mask is None:
+        return []
+
+    inliers = inlier_mask.ravel().astype(bool)
+    pts_o = pts_o[inliers]
+    pts_b = pts_b[inliers]
+
+    result = []
+    for (xo, yo), (xb, yb) in zip(pts_o, pts_b):
+        result.append((float(xo), float(yo), float(xb), float(yb)))
+    return result
+
+
+def _compute_common_bounds(
+    ds_ortho: gdal.Dataset,
+    ds_base: gdal.Dataset,
+    target_srs: osr.SpatialReference,
+    aoi_union: Optional[ogr.Geometry],
+    aoi_srs: Optional[osr.SpatialReference],
+    basemap_is_dynamic_web: bool = False,
+) -> Optional[Tuple[float, float, float, float]]:
+    """Compute intersection bounds in target CRS.  Logs CRS/extent warnings."""
+    def fp_for(ds: gdal.Dataset, label: str) -> Tuple[ogr.Geometry, osr.SpatialReference]:
+        gt = ds.GetGeoTransform(can_return_null=True)
+        if gt is None:
+            raise RuntimeError(f'{label}: missing geotransform.')
+        proj = ds.GetProjectionRef() or ''
+        srs = srs_from_wkt(proj)
+        if srs is None:
+            raise RuntimeError(f'{label}: missing CRS.')
+        fp = geom_from_raster_bounds(gt, ds.RasterXSize, ds.RasterYSize)
+        return fp, srs
+
+    fp_o, srs_o = fp_for(ds_ortho, 'ortho')
+    fp_b, srs_b = fp_for(ds_base, 'basemap')
+
+    # CRS comparison — warn + on-the-fly reproject when they differ.
+    epsg_o = get_epsg_code(srs_o)
+    epsg_b = get_epsg_code(srs_b)
+    target_epsg_code = get_epsg_code(target_srs)
+    if not srs_o.IsSame(srs_b):
+        _warn(
+            f'CRS mismatch: ortho EPSG:{epsg_o or "?"} vs basemap EPSG:{epsg_b or "?"}. '
+            f'Both will be reprojected on-the-fly to EPSG:{target_epsg_code or "?"} for comparison.'
+        )
+    elif not srs_o.IsSame(target_srs):
+        _step(
+            f'Ortho+basemap CRS EPSG:{epsg_o or "?"} differs from target EPSG:{target_epsg_code or "?"}. '
+            f'Reprojecting to target CRS for QC grid.'
+        )
+
+    fp_o_tgt = transform_geom(fp_o, srs_o, target_srs)
+    area_o = fp_o_tgt.GetArea()
+    inter: Optional[ogr.Geometry]
+
+    if basemap_is_dynamic_web:
+        _step('Dynamic web basemap mode: requesting basemap only for ortho/AOI extent.')
+        inter = fp_o_tgt.Clone()
+    else:
+        fp_b_tgt: Optional[ogr.Geometry] = None
+        try:
+            fp_b_tgt = transform_geom(fp_b, srs_b, target_srs)
+        except Exception:
+            fp_b_tgt = None
+
+        if fp_b_tgt is None or fp_b_tgt.IsEmpty() or fp_b_tgt.GetArea() <= 0:
+            _warn(
+                'Basemap footprint cannot be reliably transformed to target CRS. '
+                'Using ortho/AOI bounds directly for QC.'
+            )
+            inter = fp_o_tgt.Clone()
+        else:
+            inter = fp_o_tgt.Intersection(fp_b_tgt)
+            if inter is None or inter.IsEmpty() or inter.GetArea() <= 0:
+                return None
+
+            inter_area = inter.GetArea()
+            ortho_covered_pct = (inter_area / area_o * 100.0) if area_o > 0 else 0.0
+            if ortho_covered_pct < 99.5:
+                _warn(
+                    f'Extents differ: basemap covers {ortho_covered_pct:.1f}% of ortho area. '
+                    f'QC will use intersection only.'
+                )
+            else:
+                _ok(f'Basemap fully covers ortho extent ({ortho_covered_pct:.1f}%).')
+
+    if aoi_union is not None and aoi_srs is not None:
+        if aoi_srs.IsSame(target_srs):
+            aoi_tgt = aoi_union.Clone()
+        else:
+            aoi_tgt = transform_geom(aoi_union, aoi_srs, target_srs)
+        inter = inter.Intersection(aoi_tgt)
+        if inter is None or inter.IsEmpty() or inter.GetArea() <= 0:
+            return None
+    minx, maxx, miny, maxy = inter.GetEnvelope()
+    if minx >= maxx or miny >= maxy:
+        return None
+    return (float(minx), float(miny), float(maxx), float(maxy))
+
+
+def compute_auto_qc_metrics(
+    ortho_path: Path,
+    basemap_path: Optional[Path],
+    esri_url: Optional[str],
+    target_epsg: int,
+    aoi_union: Optional[ogr.Geometry],
+    aoi_srs: Optional[osr.SpatialReference],
+    max_shift_m: float,
+    target_res_m: Optional[float],
+    ratio_thresh: float,
+    ransac_reproj: float,
+    out_matches_xls: Path,
+    out_points_shp: Path,
+) -> Tuple[Optional[Dict[str, float]], Optional[str]]:
+    ds_o = gdal.Open(str(ortho_path), gdal.GA_ReadOnly)
+    ds_b, basemap_label = _open_basemap_dataset(basemap_path, esri_url)
+    if ds_o is None:
+        return None, f'Failed to open ortho for QC: {ortho_path}'
+    if ds_b is None:
+        return None, f'Failed to open basemap for QC: {basemap_label or basemap_path}'
+
+    target_srs = srs_from_epsg(target_epsg)
+    basemap_is_dynamic_web = basemap_path is None and bool(esri_url)
+    bounds = _compute_common_bounds(
+        ds_o,
+        ds_b,
+        target_srs,
+        aoi_union,
+        aoi_srs,
+        basemap_is_dynamic_web=basemap_is_dynamic_web,
+    )
+    if bounds is None:
+        return None, 'No common overlap between ortho and basemap (after AOI clip).'
+
+    base_gt = ds_b.GetGeoTransform(can_return_null=True)
+    if base_gt is None:
+        return None, 'Basemap missing geotransform.'
+    base_res = abs(float(base_gt[1])) if abs(float(base_gt[1])) > 0 else 10.0
+    res_m = float(target_res_m) if target_res_m and target_res_m > 0 else base_res
+
+    warp_kwargs = dict(
+        format='MEM',
+        dstSRS=f'EPSG:{target_epsg}',
+        outputBounds=bounds,
+        xRes=res_m,
+        yRes=res_m,
+        resampleAlg='bilinear',
+        multithread=True,
+        dstAlpha=True,
+        errorThreshold=0.0,
+    )
+    w_o = gdal.Warp('', ds_o, **warp_kwargs)
+    w_b = gdal.Warp('', ds_b, **warp_kwargs)
+    if w_o is None or w_b is None:
+        return None, 'Failed to warp ortho/basemap to common grid for QC.'
+
+    arr_o, mask_o = _band_data_and_valid_mask(w_o)
+    arr_b, mask_b = _band_data_and_valid_mask(w_b)
+    if arr_o.shape != arr_b.shape:
+        return None, 'Warped ortho/basemap shape mismatch.'
+    h, w = arr_o.shape
+    if h < 32 or w < 32:
+        return None, 'Common overlap too small for feature matching.'
+
+    gt = w_o.GetGeoTransform(can_return_null=True)
+    if gt is None:
+        return None, 'Missing geotransform in warped QC grid.'
+
+    _step(f'  AKAZE feature matching (grid {w}x{h} @ {res_m:.1f} m/px)')
+
+    matches = _akaze_match(
+        arr_o, arr_b, mask_o, mask_b,
+        ratio_thresh=ratio_thresh,
+        ransac_reproj=ransac_reproj,
+    )
+
+    if not matches:
+        return None, 'AKAZE matching produced no inlier correspondences.'
+
+    _ok(f'  AKAZE inliers: {len(matches)}')
+
+    max_shift_px = max_shift_m / max(res_m, 1e-9)
+    rows: List[Dict[str, float]] = []
+    dx_vals: List[float] = []
+    dy_vals: List[float] = []
+    r_vals: List[float] = []
+
+    for xo_px, yo_px, xb_px, yb_px in matches:
+        dx_px = xb_px - xo_px
+        dy_px = yb_px - yo_px
+        if abs(dx_px) > max_shift_px or abs(dy_px) > max_shift_px:
+            continue
+
+        dx_m = dx_px * res_m
+        dy_m = dy_px * res_m
+        r_m = math.hypot(dx_m, dy_m)
+
+        # Map ortho keypoint pixel to projected coordinates.
+        x_map = gt[0] + (xo_px + 0.5) * gt[1] + (yo_px + 0.5) * gt[2]
+        y_map = gt[3] + (xo_px + 0.5) * gt[4] + (yo_px + 0.5) * gt[5]
+
+        rows.append(
+            {
+                'x_2100': float(x_map),
+                'y_2100': float(y_map),
+                'dx_px': float(dx_px),
+                'dy_px': float(dy_px),
+                'dx_m': float(dx_m),
+                'dy_m': float(dy_m),
+                'radial_m': float(r_m),
+            }
+        )
+        dx_vals.append(dx_m)
+        dy_vals.append(dy_m)
+        r_vals.append(r_m)
+
+    out_matches_xls.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = ['x_2100', 'y_2100', 'dx_px', 'dy_px', 'dx_m', 'dy_m', 'radial_m']
+    write_xlsx(out_matches_xls, fieldnames, rows)
+    write_qc_points_shapefile(out_points_shp, rows, epsg=target_epsg)
+
+    if not r_vals:
+        return None, 'No matches survived max-shift filter for CE90/RMSE.'
+
+    dx_arr = np.array(dx_vals, dtype=np.float64)
+    dy_arr = np.array(dy_vals, dtype=np.float64)
+    rr_arr = np.array(r_vals, dtype=np.float64)
+    metrics = {
+        'match_count': float(rr_arr.size),
+        'mean_dx_m': float(np.mean(dx_arr)),
+        'mean_dy_m': float(np.mean(dy_arr)),
+        'rmse_x_m': float(np.sqrt(np.mean(dx_arr ** 2))),
+        'rmse_y_m': float(np.sqrt(np.mean(dy_arr ** 2))),
+        'rmse_r_m': float(np.sqrt(np.mean(rr_arr ** 2))),
+        'ce90_m': float(np.percentile(rr_arr, 90)),
+        'median_r_m': float(np.median(rr_arr)),
+        'p95_r_m': float(np.percentile(rr_arr, 95)),
+        'target_res_m': float(res_m),
+    }
+    return metrics, None
+
+
+def _xlsx_col_name(idx1: int) -> str:
+    out = ''
+    n = idx1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out = chr(65 + rem) + out
+    return out
+
+
+def _xml_escape(s: str) -> str:
+    return (
+        s.replace('&', '&amp;')
+        .replace('<', '&lt;')
+        .replace('>', '&gt;')
+        .replace('\"', '&quot;')
+        .replace("'", '&apos;')
+    )
+
+
+def write_xlsx(path: Path, headers: List[str], rows: List[Dict[str, float]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    headers_esc = [_xml_escape(str(h)) for h in headers]
+
+    sheet_rows: List[str] = []
+    header_cells: List[str] = []
+    for ci, h in enumerate(headers_esc, start=1):
+        ref = f'{_xlsx_col_name(ci)}1'
+        header_cells.append(f'<c r="{ref}" t="inlineStr"><is><t>{h}</t></is></c>')
+    sheet_rows.append(f'<row r="1">{"".join(header_cells)}</row>')
+
+    for ri, row in enumerate(rows, start=2):
+        cells: List[str] = []
+        for ci, h in enumerate(headers, start=1):
+            ref = f'{_xlsx_col_name(ci)}{ri}'
+            v = row.get(h, '')
+            if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                cells.append(f'<c r="{ref}"><v>{v}</v></c>')
+            else:
+                txt = _xml_escape(str(v))
+                cells.append(f'<c r="{ref}" t="inlineStr"><is><t>{txt}</t></is></c>')
+        sheet_rows.append(f'<row r="{ri}">{"".join(cells)}</row>')
+
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f'<sheetData>{"".join(sheet_rows)}</sheetData>'
+        '</worksheet>'
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/styles.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        '</Types>'
+    )
+    rels_root = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="xl/workbook.xml"/>'
+        '</Relationships>'
+    )
+    workbook_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="matches" sheetId="1" r:id="rId1"/></sheets>'
+        '</workbook>'
+    )
+    workbook_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        'Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" '
+        'Target="styles.xml"/>'
+        '</Relationships>'
+    )
+    styles_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>'
+        '<fills count="1"><fill><patternFill patternType="none"/></fill></fills>'
+        '<borders count="1"><border/></borders>'
+        '<cellStyleXfs count="1"><xf/></cellStyleXfs>'
+        '<cellXfs count="1"><xf xfId="0"/></cellXfs>'
+        '</styleSheet>'
+    )
+    with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr('[Content_Types].xml', content_types)
+        zf.writestr('_rels/.rels', rels_root)
+        zf.writestr('xl/workbook.xml', workbook_xml)
+        zf.writestr('xl/_rels/workbook.xml.rels', workbook_rels)
+        zf.writestr('xl/worksheets/sheet1.xml', sheet_xml)
+        zf.writestr('xl/styles.xml', styles_xml)
+
+
+def write_qc_points_shapefile(path: Path, rows: List[Dict[str, float]], epsg: int = 2100) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    drv = ogr.GetDriverByName('ESRI Shapefile')
+    if drv is None:
+        raise RuntimeError('OGR ESRI Shapefile driver is unavailable.')
+    if path.exists():
+        drv.DeleteDataSource(str(path))
+    ds = drv.CreateDataSource(str(path))
+    if ds is None:
+        raise RuntimeError(f'Failed creating shapefile datasource: {path}')
+
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(int(epsg))
     try:
         srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
     except Exception:
         pass
 
-
-def srs_from_wkt(wkt: str, source_name: str) -> osr.SpatialReference:
-    if not wkt or not wkt.strip():
-        raise RuntimeError(f"{source_name} has no CRS defined.")
-    srs = osr.SpatialReference()
-    srs.ImportFromWkt(wkt)
-    _set_traditional_axis(srs)
-    return srs
-
-
-def read_raster_info(path: Path) -> RasterInfo:
-    ds = gdal.Open(str(path), gdal.GA_ReadOnly)
-    if ds is None:
-        raise RuntimeError(f"Cannot open raster: {path}")
-    gt = ds.GetGeoTransform()
-    srs_wkt = ds.GetProjection()
-    band = ds.GetRasterBand(1)
-    nodata = band.GetNoDataValue()
-    info = RasterInfo(
-        path=path,
-        width=ds.RasterXSize,
-        height=ds.RasterYSize,
-        gt=gt,
-        srs_wkt=srs_wkt,
-        pixel_size_x=abs(gt[1]),
-        pixel_size_y=abs(gt[5]),
-        n_bands=ds.RasterCount,
-        dtype=band.DataType,
-        nodata=nodata,
-    )
-    ds = None
-    return info
-
-
-def _raster_polygon(info: RasterInfo) -> ogr.Geometry:
-    def p(col: float, row: float) -> Tuple[float, float]:
-        x = info.gt[0] + col * info.gt[1] + row * info.gt[2]
-        y = info.gt[3] + col * info.gt[4] + row * info.gt[5]
-        return x, y
-
-    p00 = p(0.0, 0.0)
-    p10 = p(float(info.width), 0.0)
-    p11 = p(float(info.width), float(info.height))
-    p01 = p(0.0, float(info.height))
-    ring = ogr.Geometry(ogr.wkbLinearRing)
-    ring.AddPoint(p00[0], p00[1])
-    ring.AddPoint(p10[0], p10[1])
-    ring.AddPoint(p11[0], p11[1])
-    ring.AddPoint(p01[0], p01[1])
-    ring.AddPoint(p00[0], p00[1])
-    poly = ogr.Geometry(ogr.wkbPolygon)
-    poly.AddGeometry(ring)
-    if not poly.IsValid():
-        poly = poly.Buffer(0)
-    return poly
-
-
-def compute_overlap_extent_in_target(
-    info_a: RasterInfo,
-    srs_a: osr.SpatialReference,
-    info_b: RasterInfo,
-    srs_b: osr.SpatialReference,
-    target_srs: osr.SpatialReference,
-) -> Optional[Tuple[float, float, float, float]]:
-    pa = _raster_polygon(info_a)
-    pb = _raster_polygon(info_b)
-
-    cta = osr.CoordinateTransformation(srs_a, target_srs)
-    ctb = osr.CoordinateTransformation(srs_b, target_srs)
-    pa.Transform(cta)
-    pb.Transform(ctb)
-
-    inter = pa.Intersection(pb)
-    if inter is None or inter.IsEmpty():
-        return None
-    if not inter.IsValid():
-        inter = inter.Buffer(0)
-    if inter is None or inter.IsEmpty():
-        return None
-    xmin, xmax, ymin, ymax = inter.GetEnvelope()
-    if xmin >= xmax or ymin >= ymax:
-        return None
-    return (float(xmin), float(ymin), float(xmax), float(ymax))
-
-
-def compute_overlap_extent(
-    info_a: RasterInfo, info_b: RasterInfo
-) -> Optional[Tuple[float, float, float, float]]:
-    """Return (xmin, ymin, xmax, ymax) of the geographic overlap, or None."""
-    def extent(info: RasterInfo) -> Tuple[float, float, float, float]:
-        x0 = info.gt[0]
-        y0 = info.gt[3]
-        x1 = x0 + info.width * info.gt[1] + info.height * info.gt[2]
-        y1 = y0 + info.width * info.gt[4] + info.height * info.gt[5]
-        return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
-
-    ea = extent(info_a)
-    eb = extent(info_b)
-    xmin = max(ea[0], eb[0])
-    ymin = max(ea[1], eb[1])
-    xmax = min(ea[2], eb[2])
-    ymax = min(ea[3], eb[3])
-    if xmin >= xmax or ymin >= ymax:
-        return None
-    return (xmin, ymin, xmax, ymax)
-
-
-def reproject_to_common(
-    src_path: Path,
-    dst_path: Path,
-    target_srs_wkt: str,
-    extent: Tuple[float, float, float, float],
-    pixel_size: float,
-    *,
-    resample: str = "bilinear",
-    as_single_band: bool = True,
-) -> Path:
-    """Warp src_path to dst_path matching target CRS, extent and pixel size.
-
-    If as_single_band and source is multi-band, average to single band (luminance).
-    """
-    _step(f"Reprojecting {src_path.name} -> {dst_path.name} (res={pixel_size})")
-    xmin, ymin, xmax, ymax = extent
-
-    warp_opts = gdal.WarpOptions(
-        format="GTiff",
-        outputBounds=(xmin, ymin, xmax, ymax),
-        xRes=pixel_size,
-        yRes=pixel_size,
-        dstSRS=target_srs_wkt,
-        resampleAlg=resample,
-        creationOptions=["COMPRESS=LZW", "TILED=YES", "BIGTIFF=IF_SAFER"],
-    )
-    ds = gdal.Warp(str(dst_path), str(src_path), options=warp_opts)
-    if ds is None:
-        raise RuntimeError(f"gdal.Warp failed for {src_path}")
-
-    # If multi-band, convert to single-band luminance (0.299R + 0.587G + 0.114B)
-    if as_single_band and ds.RasterCount >= 3:
-        _step(f"Converting {dst_path.name} to single-band luminance")
-        w, h = ds.RasterXSize, ds.RasterYSize
-        r = ds.GetRasterBand(1).ReadAsArray().astype(np.float32)
-        g = ds.GetRasterBand(2).ReadAsArray().astype(np.float32)
-        b = ds.GetRasterBand(3).ReadAsArray().astype(np.float32)
-        lum = 0.299 * r + 0.587 * g + 0.114 * b
+    layer = ds.CreateLayer(path.stem, srs, ogr.wkbPoint)
+    if layer is None:
         ds = None
+        raise RuntimeError(f'Failed creating layer in shapefile: {path}')
 
-        drv = gdal.GetDriverByName("GTiff")
-        gt = read_raster_info(dst_path).gt
-        srs = target_srs_wkt
-        lum_path = dst_path.with_name(dst_path.stem + "_lum.tif")
-        out_ds = drv.Create(str(lum_path), w, h, 1, gdal.GDT_Float32,
-                            ["COMPRESS=LZW", "TILED=YES", "BIGTIFF=IF_SAFER"])
-        out_ds.SetGeoTransform(gt)
-        out_ds.SetProjection(srs)
-        out_ds.GetRasterBand(1).WriteArray(lum)
-        out_ds.GetRasterBand(1).SetNoDataValue(0.0)
-        out_ds.FlushCache()
-        out_ds = None
-        return lum_path
-    ds = None
-    return dst_path
-
-
-def read_band_as_float(path: Path, band: int = 1) -> Tuple[np.ndarray, RasterInfo]:
-    """Read a single band as float32 array."""
-    info = read_raster_info(path)
-    ds = gdal.Open(str(path), gdal.GA_ReadOnly)
-    arr = ds.GetRasterBand(band).ReadAsArray().astype(np.float32)
-    ds = None
-    return arr, info
-
-
-# ---------------------------------------------------------------------------
-# Phase cross-correlation (numpy/scipy only)
-# ---------------------------------------------------------------------------
-
-def phase_cross_correlation(
-    ref_tile: np.ndarray,
-    tgt_tile: np.ndarray,
-    upsample_factor: int = 10,
-) -> Tuple[float, float, float]:
-    """Compute sub-pixel (dy, dx) shift and normalised peak correlation.
-
-    Uses the frequency-domain approach:
-        Cross-power spectrum = FFT(ref) * conj(FFT(tgt)) / |...|
-        Peak of inverse FFT gives integer shift; upsampled refinement for sub-pixel.
-
-    Returns (dy, dx, peak_correlation) where dy is row-shift, dx is col-shift.
-    The shift means: tgt is displaced by (dy, dx) relative to ref.
-    """
-    from numpy.fft import fft2, ifft2, fftshift
-
-    # Normalise tiles to zero-mean, unit-variance
-    ref = ref_tile - np.mean(ref_tile)
-    tgt = tgt_tile - np.mean(tgt_tile)
-    ref_std = np.std(ref)
-    tgt_std = np.std(tgt)
-    if ref_std < 1e-6 or tgt_std < 1e-6:
-        return 0.0, 0.0, 0.0
-    ref = ref / ref_std
-    tgt = tgt / tgt_std
-
-    shape = ref.shape
-    f_ref = fft2(ref)
-    f_tgt = fft2(tgt)
-
-    # Cross-power spectrum
-    cross = f_ref * np.conj(f_tgt)
-    eps = np.finfo(np.float32).eps
-    cross /= np.abs(cross) + eps
-
-    # Inverse FFT → correlation surface
-    corr = np.real(ifft2(cross))
-    corr = fftshift(corr)
-
-    # Integer peak
-    peak_idx = np.unravel_index(np.argmax(corr), corr.shape)
-    peak_val = corr[peak_idx]
-    cy, cx = shape[0] // 2, shape[1] // 2
-    dy_int = peak_idx[0] - cy
-    dx_int = peak_idx[1] - cx
-
-    # Sub-pixel refinement via parabolic interpolation around peak
-    dy_sub, dx_sub = 0.0, 0.0
-    py, px = peak_idx
-
-    if 1 <= py < shape[0] - 1:
-        vm1 = corr[py - 1, px]
-        v0 = corr[py, px]
-        vp1 = corr[py + 1, px]
-        denom = 2.0 * (2.0 * v0 - vm1 - vp1)
-        if abs(denom) > 1e-12:
-            dy_sub = (vm1 - vp1) / denom
-
-    if 1 <= px < shape[1] - 1:
-        vm1 = corr[py, px - 1]
-        v0 = corr[py, px]
-        vp1 = corr[py, px + 1]
-        denom = 2.0 * (2.0 * v0 - vm1 - vp1)
-        if abs(denom) > 1e-12:
-            dx_sub = (vm1 - vp1) / denom
-
-    dy = float(dy_int) + dy_sub
-    dx = float(dx_int) + dx_sub
-
-    return dy, dx, float(peak_val)
-
-
-# ---------------------------------------------------------------------------
-# Grid-based displacement measurement
-# ---------------------------------------------------------------------------
-
-@dataclass
-class TileResult:
-    """Displacement measurement for a single tile."""
-    tile_idx: int
-    col_off: int
-    row_off: int
-    tile_w: int
-    tile_h: int
-    center_x: float    # map coordinate (CRS units)
-    center_y: float    # map coordinate (CRS units)
-    dx_px: float       # column shift in pixels
-    dy_px: float       # row shift in pixels
-    dx_m: float        # easting shift in CRS units (metres)
-    dy_m: float        # northing shift in CRS units (metres)
-    shift_m: float     # total displacement magnitude
-    correlation: float  # normalised peak correlation [0–1]
-    valid: bool
-
-
-def measure_grid_displacements(
-    ref_arr: np.ndarray,
-    tgt_arr: np.ndarray,
-    gt: Tuple[float, float, float, float, float, float],
-    tile_size: int,
-    min_correlation: float,
-    max_shift_px: float,
-    nodata_fraction_limit: float = 0.25,
-) -> List[TileResult]:
-    """Measure displacement on a regular grid of tiles.
-
-    Args:
-        ref_arr: reference (basemap) as 2D float32
-        tgt_arr: target (ortho) as 2D float32, same shape as ref_arr
-        gt: geotransform of both arrays (identical)
-        tile_size: tile side length in pixels
-        min_correlation: minimum peak correlation to accept
-        max_shift_px: maximum displacement in pixels to accept
-        nodata_fraction_limit: skip tile if >this fraction is zero/nodata
-
-    Returns list of TileResult.
-    """
-    h, w = ref_arr.shape
-    px_x = abs(gt[1])
-    px_y = abs(gt[5])
-    results: List[TileResult] = []
-    idx = 0
-
-    ny = h // tile_size
-    nx = w // tile_size
-
-    _ok(f"Grid: {nx}x{ny} tiles of {tile_size}x{tile_size} px "
-        f"(pixel size: {px_x:.4f} x {px_y:.4f} CRS units)")
-
-    for iy in range(ny):
-        for ix in range(nx):
-            r0 = iy * tile_size
-            c0 = ix * tile_size
-            ref_tile = ref_arr[r0:r0 + tile_size, c0:c0 + tile_size]
-            tgt_tile = tgt_arr[r0:r0 + tile_size, c0:c0 + tile_size]
-
-            # Skip tiles with too much nodata (zeros)
-            ref_valid_frac = np.count_nonzero(ref_tile) / ref_tile.size
-            tgt_valid_frac = np.count_nonzero(tgt_tile) / tgt_tile.size
-            if ref_valid_frac < (1.0 - nodata_fraction_limit) or \
-               tgt_valid_frac < (1.0 - nodata_fraction_limit):
-                results.append(TileResult(
-                    tile_idx=idx, col_off=c0, row_off=r0,
-                    tile_w=tile_size, tile_h=tile_size,
-                    center_x=gt[0] + (c0 + tile_size / 2) * gt[1],
-                    center_y=gt[3] + (r0 + tile_size / 2) * gt[5],
-                    dx_px=0, dy_px=0, dx_m=0, dy_m=0, shift_m=0,
-                    correlation=0.0, valid=False,
-                ))
-                idx += 1
-                continue
-
-            dy_px, dx_px, corr = phase_cross_correlation(ref_tile, tgt_tile)
-
-            shift_px = math.hypot(dx_px, dy_px)
-            valid = corr >= min_correlation and shift_px <= max_shift_px
-
-            center_x = gt[0] + (c0 + tile_size / 2) * gt[1]
-            center_y = gt[3] + (r0 + tile_size / 2) * gt[5]
-            dx_m = dx_px * px_x
-            dy_m = dy_px * px_y
-            shift_m = math.hypot(dx_m, dy_m)
-
-            results.append(TileResult(
-                tile_idx=idx, col_off=c0, row_off=r0,
-                tile_w=tile_size, tile_h=tile_size,
-                center_x=center_x, center_y=center_y,
-                dx_px=dx_px, dy_px=dy_px,
-                dx_m=dx_m, dy_m=dy_m,
-                shift_m=shift_m,
-                correlation=corr,
-                valid=valid,
-            ))
-            idx += 1
-
-    return results
-
-
-# ---------------------------------------------------------------------------
-# Statistics
-# ---------------------------------------------------------------------------
-
-@dataclass
-class AccuracyStats:
-    n_tiles_total: int
-    n_tiles_valid: int
-    n_tiles_rejected: int
-    mean_dx_m: float
-    mean_dy_m: float
-    std_dx_m: float
-    std_dy_m: float
-    rmse_x_m: float
-    rmse_y_m: float
-    rmse_total_m: float
-    ce90_m: float
-    ce95_m: float
-    max_shift_m: float
-    median_shift_m: float
-    mean_correlation: float
-
-
-def compute_accuracy_stats(results: List[TileResult]) -> AccuracyStats:
-    valid = [r for r in results if r.valid]
-    n_total = len(results)
-    n_valid = len(valid)
-    n_rejected = n_total - n_valid
-
-    if n_valid == 0:
-        return AccuracyStats(
-            n_tiles_total=n_total, n_tiles_valid=0, n_tiles_rejected=n_rejected,
-            mean_dx_m=0, mean_dy_m=0, std_dx_m=0, std_dy_m=0,
-            rmse_x_m=0, rmse_y_m=0, rmse_total_m=0,
-            ce90_m=0, ce95_m=0, max_shift_m=0, median_shift_m=0,
-            mean_correlation=0,
-        )
-
-    dx = np.array([r.dx_m for r in valid])
-    dy = np.array([r.dy_m for r in valid])
-    shifts = np.array([r.shift_m for r in valid])
-    corrs = np.array([r.correlation for r in valid])
-
-    rmse_x = float(np.sqrt(np.mean(dx ** 2)))
-    rmse_y = float(np.sqrt(np.mean(dy ** 2)))
-    rmse_total = float(np.sqrt(np.mean(dx ** 2 + dy ** 2)))
-
-    # CE90 / CE95: circular error at 90th / 95th percentile
-    ce90 = float(np.percentile(shifts, 90))
-    ce95 = float(np.percentile(shifts, 95))
-
-    return AccuracyStats(
-        n_tiles_total=n_total,
-        n_tiles_valid=n_valid,
-        n_tiles_rejected=n_rejected,
-        mean_dx_m=float(np.mean(dx)),
-        mean_dy_m=float(np.mean(dy)),
-        std_dx_m=float(np.std(dx)),
-        std_dy_m=float(np.std(dy)),
-        rmse_x_m=rmse_x,
-        rmse_y_m=rmse_y,
-        rmse_total_m=rmse_total,
-        ce90_m=ce90,
-        ce95_m=ce95,
-        max_shift_m=float(np.max(shifts)),
-        median_shift_m=float(np.median(shifts)),
-        mean_correlation=float(np.mean(corrs)),
-    )
-
-
-# ---------------------------------------------------------------------------
-# Output writers
-# ---------------------------------------------------------------------------
-
-def write_displacement_csv(results: List[TileResult], out_path: Path) -> None:
-    fieldnames = [
-        "tile_idx", "col_off", "row_off", "center_x", "center_y",
-        "dx_px", "dy_px", "dx_m", "dy_m", "shift_m",
-        "correlation", "valid",
+    fields = [
+        ('name', ogr.OFTString, 32),
+        ('role', ogr.OFTString, 8),
+        ('pair_id', ogr.OFTInteger, 0),
+        ('x_2100', ogr.OFTReal, 0),
+        ('y_2100', ogr.OFTReal, 0),
+        ('dx_m', ogr.OFTReal, 0),
+        ('dy_m', ogr.OFTReal, 0),
+        ('radial_m', ogr.OFTReal, 0),
     ]
-    with open(out_path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for r in results:
-            writer.writerow({
-                "tile_idx": r.tile_idx,
-                "col_off": r.col_off,
-                "row_off": r.row_off,
-                "center_x": f"{r.center_x:.4f}",
-                "center_y": f"{r.center_y:.4f}",
-                "dx_px": f"{r.dx_px:.3f}",
-                "dy_px": f"{r.dy_px:.3f}",
-                "dx_m": f"{r.dx_m:.3f}",
-                "dy_m": f"{r.dy_m:.3f}",
-                "shift_m": f"{r.shift_m:.3f}",
-                "correlation": f"{r.correlation:.4f}",
-                "valid": r.valid,
-            })
-    _ok(f"Displacement CSV: {out_path.name} ({len(results)} tiles)")
+    for nm, ftype, width in fields:
+        fd = ogr.FieldDefn(nm, ftype)
+        if width > 0:
+            fd.SetWidth(width)
+        layer.CreateField(fd)
 
-
-def write_error_heatmap_geotiff(
-    results: List[TileResult],
-    gt: Tuple[float, float, float, float, float, float],
-    srs_wkt: str,
-    tile_size: int,
-    array_shape: Tuple[int, int],
-    out_path: Path,
-) -> None:
-    """Write a GeoTIFF where each tile cell contains the shift magnitude (metres)."""
-    h, w = array_shape
-    ny = h // tile_size
-    nx = w // tile_size
-
-    heatmap = np.full((ny, nx), np.nan, dtype=np.float32)
-    for r in results:
-        iy = r.row_off // tile_size
-        ix = r.col_off // tile_size
-        if 0 <= iy < ny and 0 <= ix < nx:
-            heatmap[iy, ix] = r.shift_m if r.valid else np.nan
-
-    # Geotransform for the coarser grid
-    tile_gt = (
-        gt[0],
-        gt[1] * tile_size,
-        gt[2] * tile_size,
-        gt[3],
-        gt[4] * tile_size,
-        gt[5] * tile_size,
-    )
-
-    drv = gdal.GetDriverByName("GTiff")
-    ds = drv.Create(str(out_path), nx, ny, 1, gdal.GDT_Float32,
-                    ["COMPRESS=LZW", "TILED=YES"])
-    ds.SetGeoTransform(tile_gt)
-    ds.SetProjection(srs_wkt)
-    band = ds.GetRasterBand(1)
-    band.SetNoDataValue(-9999.0)
-    heatmap_out = np.where(np.isnan(heatmap), -9999.0, heatmap)
-    band.WriteArray(heatmap_out)
-    band.SetDescription("planimetric_shift_m")
-    ds.FlushCache()
-    ds = None
-    _ok(f"Error heatmap GeoTIFF: {out_path.name} ({nx}x{ny} cells)")
-
-
-def write_displacement_vector_shapefile(
-    results: List[TileResult],
-    srs_wkt: str,
-    out_path: Path,
-) -> None:
-    """Write a point shapefile with displacement vectors as attributes."""
-    drv = ogr.GetDriverByName("ESRI Shapefile")
-    if out_path.exists():
-        drv.DeleteDataSource(str(out_path))
-    ds = drv.CreateDataSource(str(out_path))
-    srs = osr.SpatialReference()
-    srs.ImportFromWkt(srs_wkt)
-    layer = ds.CreateLayer("displacements", srs, ogr.wkbPoint)
-
-    layer.CreateField(ogr.FieldDefn("tile_idx", ogr.OFTInteger))
-    for fname in ["dx_m", "dy_m", "shift_m", "corr"]:
-        fld = ogr.FieldDefn(fname, ogr.OFTReal)
-        fld.SetWidth(12)
-        fld.SetPrecision(3)
-        layer.CreateField(fld)
-    fld_valid = ogr.FieldDefn("valid", ogr.OFTInteger)
-    layer.CreateField(fld_valid)
-
-    for r in results:
+    def _add_point(name: str, role: str, pair_id: int, x: float, y: float, dx: float, dy: float, r: float) -> None:
         feat = ogr.Feature(layer.GetLayerDefn())
-        feat.SetField("tile_idx", int(r.tile_idx))
-        feat.SetField("dx_m", float(r.dx_m))
-        feat.SetField("dy_m", float(r.dy_m))
-        feat.SetField("shift_m", float(r.shift_m))
-        feat.SetField("corr", float(r.correlation))
-        feat.SetField("valid", 1 if r.valid else 0)
-        pt = ogr.Geometry(ogr.wkbPoint)
-        pt.AddPoint(r.center_x, r.center_y)
-        feat.SetGeometry(pt)
+        feat.SetField('name', name)
+        feat.SetField('role', role)
+        feat.SetField('pair_id', int(pair_id))
+        feat.SetField('x_2100', float(x))
+        feat.SetField('y_2100', float(y))
+        feat.SetField('dx_m', float(dx))
+        feat.SetField('dy_m', float(dy))
+        feat.SetField('radial_m', float(r))
+        g = ogr.Geometry(ogr.wkbPoint)
+        g.AddPoint(float(x), float(y))
+        feat.SetGeometry(g)
         layer.CreateFeature(feat)
         feat = None
 
+    for i, row in enumerate(rows, start=1):
+        x_orth = float(row['x_2100'])
+        y_orth = float(row['y_2100'])
+        dx_m = float(row['dx_m'])
+        dy_m = float(row['dy_m'])
+        r_m = float(row['radial_m'])
+        x_ref = x_orth + dx_m
+        y_ref = y_orth + dy_m
+        _add_point(f'ORTH{i}', 'ORTH', i, x_orth, y_orth, dx_m, dy_m, r_m)
+        _add_point(f'REF{i}', 'REF', i, x_ref, y_ref, dx_m, dy_m, r_m)
+
     ds = None
-    _ok(f"Displacement shapefile: {out_path.name} ({len(results)} points)")
 
 
-def write_markdown_report(
-    stats: AccuracyStats,
-    ortho_path: Path,
-    basemap_path: Path,
-    pixel_size: float,
-    tile_size: int,
-    out_path: Path,
-) -> None:
-    lines = [
-        f"# Ortho Planimetric Accuracy Report",
-        f"",
-        f"**Generated**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-        f"",
-        f"## Inputs",
-        f"",
-        f"| Parameter | Value |",
-        f"|-----------|-------|",
-        f"| Orthoimage | `{ortho_path.name}` |",
-        f"| Basemap (ground truth) | `{basemap_path.name}` |",
-        f"| Comparison pixel size | {pixel_size:.4f} m |",
-        f"| Tile size | {tile_size} px ({tile_size * pixel_size:.1f} m) |",
-        f"",
-        f"## Summary Statistics",
-        f"",
-        f"| Metric | Value |",
-        f"|--------|-------|",
-        f"| Tiles measured | {stats.n_tiles_valid} / {stats.n_tiles_total} |",
-        f"| Tiles rejected | {stats.n_tiles_rejected} |",
-        f"| Mean correlation | {stats.mean_correlation:.4f} |",
-        f"",
-        f"## Planimetric Accuracy",
-        f"",
-        f"| Metric | X (Easting) | Y (Northing) | Total |",
-        f"|--------|-------------|--------------|-------|",
-        f"| Mean shift (m) | {stats.mean_dx_m:.3f} | {stats.mean_dy_m:.3f} | — |",
-        f"| Std dev (m) | {stats.std_dx_m:.3f} | {stats.std_dy_m:.3f} | — |",
-        f"| **RMSE (m)** | **{stats.rmse_x_m:.3f}** | **{stats.rmse_y_m:.3f}** | **{stats.rmse_total_m:.3f}** |",
-        f"",
-        f"| Metric | Value |",
-        f"|--------|-------|",
-        f"| **CE90** (m) | **{stats.ce90_m:.3f}** |",
-        f"| **CE95** (m) | **{stats.ce95_m:.3f}** |",
-        f"| Median shift (m) | {stats.median_shift_m:.3f} |",
-        f"| Max shift (m) | {stats.max_shift_m:.3f} |",
-        f"",
-        f"## Interpretation",
-        f"",
-        f"- **RMSE**: Root Mean Square Error of planimetric displacement.",
-        f"- **CE90/CE95**: Circular Error at 90th/95th percentile — "
-        f"90%/95% of measured points fall within this radius of the true position.",
-        f"- **Mean shift**: Systematic bias vector. Non-zero values indicate "
-        f"a consistent translation that could be corrected by a simple shift.",
-        f"",
+@dataclass
+class OrthoRecord:
+    name: str
+    path: str
+    status: str
+    accepted_for_tiling: bool
+    width: int
+    height: int
+    bands: int
+    epsg: Optional[int]
+    crs_name: str
+    pixel_size_x: float
+    pixel_size_y: float
+    rot_x: float
+    rot_y: float
+    valid_fraction: float
+    aoi_intersection_fraction: Optional[float]
+    max_overlap_fraction: float
+    qc_basemap_path: str
+    qc_match_csv: str
+    qc_match_xls: str
+    qc_points_shp: str
+    qc_match_count: Optional[int]
+    rmse_x_m: Optional[float]
+    rmse_y_m: Optional[float]
+    rmse_r_m: Optional[float]
+    ce90_m: Optional[float]
+    issues: List[str]
+    warnings: List[str]
+    recommended_action: str
+
+
+def collect_orthos(orthos_dir: Path, explicit: List[Path]) -> List[Path]:
+    out: List[Path] = []
+    seen = set()
+
+    for p in explicit:
+        rp = p.resolve()
+        if rp.is_file() and rp not in seen:
+            out.append(rp)
+            seen.add(rp)
+
+    if orthos_dir.is_dir():
+        exts = {'.tif', '.tiff', '.jp2', '.vrt', '.ecw', '.img'}
+        for p in sorted(orthos_dir.rglob('*')):
+            if not p.is_file():
+                continue
+            if p.suffix.lower() not in exts:
+                continue
+            rp = p.resolve()
+            if rp not in seen:
+                out.append(rp)
+                seen.add(rp)
+    return out
+
+
+def classify_record(rec: OrthoRecord) -> None:
+    if rec.issues:
+        rec.status = 'FAIL'
+        rec.accepted_for_tiling = False
+        rec.recommended_action = 'Fix critical issues before delivery tiling.'
+        return
+
+    if rec.aoi_intersection_fraction is not None and rec.aoi_intersection_fraction <= 0.0:
+        rec.status = 'WARN'
+        rec.accepted_for_tiling = False
+        rec.recommended_action = 'No AOI overlap; skip for current AOI.'
+        return
+
+    if rec.valid_fraction <= 0.01:
+        rec.status = 'WARN'
+        rec.accepted_for_tiling = False
+        rec.recommended_action = 'Mostly nodata/empty; inspect before tiling.'
+        return
+
+    if rec.warnings:
+        rec.status = 'WARN'
+        rec.accepted_for_tiling = True
+        rec.recommended_action = 'Usable with caution; review warnings.'
+        return
+
+    rec.status = 'PASS'
+    rec.accepted_for_tiling = True
+    rec.recommended_action = 'Ready for D2 tiling.'
+
+
+def write_reports(out_dir: Path, records: List[OrthoRecord], expected_epsg: int) -> None:
+    ensure_dir(out_dir)
+    csv_path = out_dir / 'd1_ortho_validation.csv'
+    json_path = out_dir / 'd1_ortho_validation.json'
+    md_path = out_dir / 'd1_ortho_validation.md'
+    accepted_txt = out_dir / 'd1_accepted_orthos.txt'
+
+    headers = [
+        'name', 'path', 'status', 'accepted_for_tiling', 'width', 'height', 'bands',
+        'epsg', 'crs_name', 'pixel_size_x', 'pixel_size_y', 'rot_x', 'rot_y',
+        'valid_fraction', 'aoi_intersection_fraction', 'max_overlap_fraction',
+        'qc_basemap_path', 'qc_match_csv', 'qc_match_xls', 'qc_points_shp', 'qc_match_count', 'rmse_x_m', 'rmse_y_m', 'rmse_r_m', 'ce90_m',
+        'issues', 'warnings', 'recommended_action'
     ]
 
-    if stats.n_tiles_valid == 0:
-        lines.extend([
-            f"**WARNING**: No valid tiles were measured. Possible causes:",
-            f"- No spatial overlap between ortho and basemap",
-            f"- All tiles below correlation threshold",
-            f"- Radiometric mismatch too severe",
-        ])
+    with csv_path.open('w', encoding='utf-8', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=headers)
+        w.writeheader()
+        for r in records:
+            row = asdict(r)
+            row['issues'] = ' | '.join(r.issues)
+            row['warnings'] = ' | '.join(r.warnings)
+            w.writerow(row)
 
-    out_path.write_text("\n".join(lines), encoding="utf-8")
-    _ok(f"Markdown report: {out_path.name}")
+    summary = {
+        'generated_at': datetime.now().isoformat(),
+        'expected_epsg': expected_epsg,
+        'total': len(records),
+        'pass': sum(1 for r in records if r.status == 'PASS'),
+        'warn': sum(1 for r in records if r.status == 'WARN'),
+        'fail': sum(1 for r in records if r.status == 'FAIL'),
+        'accepted_for_tiling': sum(1 for r in records if r.accepted_for_tiling),
+        'qc_with_metrics': sum(1 for r in records if r.ce90_m is not None and r.rmse_r_m is not None),
+    }
 
+    with json_path.open('w', encoding='utf-8') as f:
+        json.dump({'summary': summary, 'records': [asdict(r) for r in records]}, f, indent=2)
 
-# ---------------------------------------------------------------------------
-# Main validation pipeline
-# ---------------------------------------------------------------------------
+    with accepted_txt.open('w', encoding='utf-8') as f:
+        for r in records:
+            if r.accepted_for_tiling:
+                f.write(f"{r.path}\n")
 
-def run_validation(
-    ortho_path: Path,
-    basemap_path: Path,
-    out_dir: Path,
-    tile_size: int = 512,
-    target_pixel_size: Optional[float] = None,
-    target_epsg: Optional[int] = None,
-    min_correlation: float = 0.3,
-    max_shift_m: float = 200.0,
-    dry_run: bool = False,
-) -> Optional[AccuracyStats]:
-    """Run the full validation pipeline.
-
-    Args:
-        ortho_path: path to the orthoimage to validate
-        basemap_path: path to the ground-truth basemap (RGB, ~0.5m)
-        out_dir: output directory for reports and artifacts
-        tile_size: correlation tile size in pixels (default 512)
-        target_pixel_size: comparison resolution in CRS units; if None,
-                           uses the coarser of the two inputs
-        target_epsg: optional EPSG code for metric comparison CRS override
-        min_correlation: minimum correlation peak to accept a tile
-        max_shift_m: maximum displacement in metres to accept a tile
-        dry_run: if True, only log what would happen
-
-    Returns AccuracyStats or None if dry_run.
-    """
-    _section("Stage D1 - Ortho Planimetric Validation")
-
-    ensure_dir(out_dir)
-    tmp_dir = out_dir / "tmp"
-    ensure_dir(tmp_dir)
-
-    # --- Read input metadata ---
-    _step("Reading input raster metadata")
-    ortho_info = read_raster_info(ortho_path)
-    basemap_info = read_raster_info(basemap_path)
-
-    _ok(f"Ortho:   {ortho_info.width}x{ortho_info.height} px, "
-        f"pixel={ortho_info.pixel_size_x:.4f}x{ortho_info.pixel_size_y:.4f}, "
-        f"bands={ortho_info.n_bands}")
-    _ok(f"Basemap: {basemap_info.width}x{basemap_info.height} px, "
-        f"pixel={basemap_info.pixel_size_x:.4f}x{basemap_info.pixel_size_y:.4f}, "
-        f"bands={basemap_info.n_bands}")
-
-    # --- Determine comparison CRS and resolution ---
-    ortho_srs = srs_from_wkt(ortho_info.srs_wkt, "Ortho")
-    basemap_srs = srs_from_wkt(basemap_info.srs_wkt, "Basemap")
-
-    target_srs: osr.SpatialReference
-    if target_epsg is not None:
-        target_srs = osr.SpatialReference()
-        target_srs.ImportFromEPSG(int(target_epsg))
-        _set_traditional_axis(target_srs)
-    elif basemap_srs.IsProjected():
-        target_srs = basemap_srs.Clone()
-    elif ortho_srs.IsProjected():
-        target_srs = ortho_srs.Clone()
-    else:
-        raise RuntimeError(
-            "Both ortho and basemap are in geographic CRS. "
-            "Please pass --target-epsg with a projected CRS."
-        )
-    _set_traditional_axis(target_srs)
-    target_srs_wkt = target_srs.ExportToWkt()
-    srs_name = target_srs.GetAttrValue("PROJCS") or target_srs.GetAttrValue("GEOGCS") or "unknown"
-    if not target_srs.IsProjected():
-        raise RuntimeError(
-            f"Target CRS is not projected ({srs_name}). "
-            "Please pass a projected --target-epsg for metric validation."
+    lines: List[str] = []
+    lines.append('# Stage D1 - Ortho Validation Report')
+    lines.append('')
+    lines.append(f"Generated: {summary['generated_at']}")
+    lines.append(f"Expected CRS: EPSG:{expected_epsg}")
+    lines.append('')
+    lines.append('## Summary')
+    lines.append('')
+    lines.append(f"- Total: {summary['total']}")
+    lines.append(f"- PASS: {summary['pass']}")
+    lines.append(f"- WARN: {summary['warn']}")
+    lines.append(f"- FAIL: {summary['fail']}")
+    lines.append(f"- Accepted for D2: {summary['accepted_for_tiling']}")
+    lines.append(f"- Auto QC metrics computed: {summary['qc_with_metrics']}")
+    lines.append('')
+    lines.append('## Results')
+    lines.append('')
+    rows_for_table: List[List[str]] = []
+    for r in records:
+        notes = '; '.join(r.issues + r.warnings) if (r.issues or r.warnings) else ''
+        rows_for_table.append(
+            [
+                r.name,
+                r.status,
+                '' if r.epsg is None else str(r.epsg),
+                '' if r.rmse_x_m is None else f'{r.rmse_x_m:.3f}',
+                '' if r.rmse_y_m is None else f'{r.rmse_y_m:.3f}',
+                '' if r.rmse_r_m is None else f'{r.rmse_r_m:.3f}',
+                '' if r.ce90_m is None else f'{r.ce90_m:.3f}',
+                '' if r.qc_match_count is None else str(r.qc_match_count),
+                notes,
+            ]
         )
 
-    if target_pixel_size is None:
-        if ortho_srs.IsProjected() and bool(ortho_srs.IsSame(target_srs)):
-            target_pixel_size = max(ortho_info.pixel_size_x, ortho_info.pixel_size_y)
-        elif basemap_srs.IsProjected() and bool(basemap_srs.IsSame(target_srs)):
-            target_pixel_size = max(basemap_info.pixel_size_x, basemap_info.pixel_size_y)
-        else:
-            target_pixel_size = max(ortho_info.pixel_size_x, ortho_info.pixel_size_y)
-    if target_pixel_size <= 0:
-        raise RuntimeError(f"Invalid target pixel size: {target_pixel_size}")
+    headers_tab = ['Ortho', 'Status', 'EPSG', 'RMSE_X_m', 'RMSE_Y_m', 'RMSE_R_m', 'CE90_m', 'Matches', 'Notes']
+    widths = [len(h) for h in headers_tab]
+    for row in rows_for_table:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+    # Keep report readable in plain text editors.
+    widths[-1] = min(max(widths[-1], 20), 120)
 
-    _ok(f"Target CRS: {srs_name}")
-    _ok(f"Comparison pixel size: {target_pixel_size:.4f} m")
-    _ok(f"Tile size: {tile_size} px = {tile_size * target_pixel_size:.1f} m on ground")
+    def _fmt_row(vals: List[str]) -> str:
+        out_cells: List[str] = []
+        for i, val in enumerate(vals):
+            v = val
+            if i == len(vals) - 1 and len(v) > widths[i]:
+                v = v[: widths[i] - 3] + '...'
+            out_cells.append(v.ljust(widths[i]))
+        return ' | '.join(out_cells)
 
-    # --- Compute overlap ---
-    _step("Computing overlap extent")
-    overlap_extent = compute_overlap_extent_in_target(
-        ortho_info,
-        ortho_srs,
-        basemap_info,
-        basemap_srs,
-        target_srs,
-    )
-    if overlap_extent is None:
-        raise RuntimeError("No overlap between ortho and basemap in target CRS.")
-    xmin, ymin, xmax, ymax = overlap_extent
-    _ok(
-        f"Overlap extent: xmin={xmin:.2f} ymin={ymin:.2f} "
-        f"xmax={xmax:.2f} ymax={ymax:.2f}"
-    )
+    lines.append('```text')
+    lines.append(_fmt_row(headers_tab))
+    lines.append('-+-'.join('-' * w for w in widths))
+    for row in rows_for_table:
+        lines.append(_fmt_row(row))
+    qc_rmse_x = [float(r.rmse_x_m) for r in records if r.rmse_x_m is not None]
+    qc_rmse_y = [float(r.rmse_y_m) for r in records if r.rmse_y_m is not None]
+    qc_rmse = [float(r.rmse_r_m) for r in records if r.rmse_r_m is not None]
+    qc_ce90 = [float(r.ce90_m) for r in records if r.ce90_m is not None]
+    if qc_rmse_x or qc_rmse_y or qc_rmse or qc_ce90:
+        lines.append('-+-'.join('-' * w for w in widths))
+        mean_rmse_x = f'{float(np.mean(np.array(qc_rmse_x, dtype=np.float64))):.3f}' if qc_rmse_x else ''
+        mean_rmse_y = f'{float(np.mean(np.array(qc_rmse_y, dtype=np.float64))):.3f}' if qc_rmse_y else ''
+        mean_rmse = f'{float(np.mean(np.array(qc_rmse, dtype=np.float64))):.3f}' if qc_rmse else ''
+        mean_ce90 = f'{float(np.mean(np.array(qc_ce90, dtype=np.float64))):.3f}' if qc_ce90 else ''
+        summary_row = ['MEAN (all validated orthos)', '', '', mean_rmse_x, mean_rmse_y, mean_rmse, mean_ce90, '', '']
+        lines.append(_fmt_row(summary_row))
+    lines.append('```')
 
-    max_shift_px = max_shift_m / target_pixel_size
-    _ok(f"Max shift filter: {max_shift_m:.1f} m = {max_shift_px:.1f} px")
+    md_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
-    if dry_run:
-        _ok("Dry run — skipping actual processing.")
-        return None
-
-    # --- Reproject both to common grid ---
-    _step("Reprojecting ortho to target CRS/overlap extent")
-    ortho_repr = reproject_to_common(
-        ortho_path,
-        tmp_dir / "ortho_repr.tif",
-        target_srs_wkt,
-        overlap_extent,
-        target_pixel_size,
-        as_single_band=True,
-    )
-
-    _step("Reprojecting basemap to target CRS/overlap extent")
-    basemap_repr = reproject_to_common(
-        basemap_path,
-        tmp_dir / "basemap_repr.tif",
-        target_srs_wkt,
-        overlap_extent,
-        target_pixel_size,
-        as_single_band=True,
-    )
-
-    # --- Read aligned arrays ---
-    _step("Reading aligned arrays")
-    ortho_arr, ortho_repr_info = read_band_as_float(ortho_repr)
-    basemap_arr, basemap_repr_info = read_band_as_float(basemap_repr)
-
-    # Ensure same shape (should be from same warp extent, but verify)
-    min_h = min(ortho_arr.shape[0], basemap_arr.shape[0])
-    min_w = min(ortho_arr.shape[1], basemap_arr.shape[1])
-    ortho_arr = ortho_arr[:min_h, :min_w]
-    basemap_arr = basemap_arr[:min_h, :min_w]
-    _ok(f"Aligned arrays: {min_w}x{min_h} px")
-
-    # --- Mask: only measure where BOTH have data ---
-    ortho_has_data = ortho_arr != 0
-    basemap_has_data = basemap_arr != 0
-    both_valid = ortho_has_data & basemap_has_data
-    overlap_frac = np.count_nonzero(both_valid) / both_valid.size
-    _ok(f"Overlap coverage: {overlap_frac * 100:.1f}%")
-
-    if overlap_frac < 0.01:
-        _warn("Less than 1% overlap — accuracy results will be unreliable.")
-
-    # --- Grid correlation ---
-    _section("Grid-Based Phase Cross-Correlation")
-    results = measure_grid_displacements(
-        ref_arr=basemap_arr,
-        tgt_arr=ortho_arr,
-        gt=ortho_repr_info.gt,
-        tile_size=tile_size,
-        min_correlation=min_correlation,
-        max_shift_px=max_shift_px,
-    )
-
-    valid_count = sum(1 for r in results if r.valid)
-    _ok(f"Measured: {valid_count} valid / {len(results)} total tiles")
-
-    # --- Compute statistics ---
-    _section("Accuracy Statistics")
-    stats = compute_accuracy_stats(results)
-
-    _ok(f"RMSE_x:  {stats.rmse_x_m:.3f} m")
-    _ok(f"RMSE_y:  {stats.rmse_y_m:.3f} m")
-    _ok(f"RMSE:    {stats.rmse_total_m:.3f} m")
-    _ok(f"CE90:    {stats.ce90_m:.3f} m")
-    _ok(f"CE95:    {stats.ce95_m:.3f} m")
-    _ok(f"Mean shift: dx={stats.mean_dx_m:.3f} m, dy={stats.mean_dy_m:.3f} m")
-    _ok(f"Median shift: {stats.median_shift_m:.3f} m")
-    _ok(f"Max shift: {stats.max_shift_m:.3f} m")
-    _ok(f"Mean correlation: {stats.mean_correlation:.4f}")
-
-    # --- Write outputs ---
-    _section("Writing Outputs")
-
-    write_displacement_csv(results, out_dir / "displacement_vectors.csv")
-
-    write_error_heatmap_geotiff(
-        results,
-        gt=ortho_repr_info.gt,
-        srs_wkt=target_srs_wkt,
-        tile_size=tile_size,
-        array_shape=(min_h, min_w),
-        out_path=out_dir / "error_heatmap.tif",
-    )
-
-    write_displacement_vector_shapefile(
-        results,
-        srs_wkt=target_srs_wkt,
-        out_path=out_dir / "displacement_vectors.shp",
-    )
-
-    write_markdown_report(
-        stats,
-        ortho_path=ortho_path,
-        basemap_path=basemap_path,
-        pixel_size=target_pixel_size,
-        tile_size=tile_size,
-        out_path=out_dir / "accuracy_report.md",
-    )
-
-    # --- Cleanup temp ---
-    _step("Cleaning up temp files")
-    for f in tmp_dir.glob("*"):
-        try:
-            f.unlink()
-        except OSError:
-            pass
-    try:
-        tmp_dir.rmdir()
-    except OSError:
-        pass
-
-    _section("Stage D1 Complete")
-    _ok(f"Done. Validated tiles={stats.n_tiles_valid} "
-        f"Rejected={stats.n_tiles_rejected} "
-        f"RMSE={stats.rmse_total_m:.3f}m CE90={stats.ce90_m:.3f}m")
-
-    return stats
+    _ok(f'Wrote CSV report: {csv_path}')
+    _ok(f'Wrote JSON report: {json_path}')
+    _ok(f'Wrote Markdown report: {md_path}')
+    _ok(f'Wrote accepted ortho list: {accepted_txt}')
 
 
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-
-def parse_args(argv: Sequence[str]) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(
-        description="Stage D1: Automated planimetric accuracy validation of orthoimagery.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=textwrap.dedent("""
-            Examples:
-              # Validate a NITF ortho tile against a national ortho basemap
-              python stage_d1_ortho_validation.py \\
-                  --ortho results_NITF-RPC/pair_X/mosaic/img_rpc00b.ntf \\
-                  --basemap data/basemaps/national_ortho_05m.tif \\
-                  --out-dir results_kh_derivatives/validation/pair_X
-
-              # Custom tile size and thresholds
-              python stage_d1_ortho_validation.py \\
-                  --ortho ortho.tif --basemap basemap.tif \\
-                  --out-dir val_out --tile-size 256 --min-correlation 0.4
-
-              # Pair auto mode (uses val3 pass3 ortho + pair basemap from data/Basemaps)
-              python stage_d1_ortho_validation.py \\
-                  --pair D3C1213-200366F027_D3C1213-200366A028 \\
-                  --image-id D3C1213-200366F027
-        """),
-    )
-
-    ap.add_argument(
-        "--ortho", required=False,
-        help="Path to the orthoimage to validate (GeoTIFF, NITF, etc.)",
-    )
-    ap.add_argument(
-        "--basemap", required=False,
-        help="Path to the ground-truth basemap raster (e.g. national ortho at 0.5m RGB).",
-    )
-    ap.add_argument(
-        "--out-dir", required=False,
-        help="Output directory for validation report and artifacts.",
-    )
-    ap.add_argument(
-        "--pair",
-        required=False,
-        help="Pair name for auto input resolution (e.g. D3C...F027_D3C...A028).",
-    )
-    ap.add_argument(
-        "--image-id",
-        required=False,
-        help="In --pair mode, image id to validate (default: pair img1).",
-    )
-    ap.add_argument(
-        "--results-asp-root",
-        default=str(DEFAULT_RESULTS_ASP_ROOT),
-        help="ASP pair results root for --pair mode.",
-    )
-    ap.add_argument(
-        "--basemaps-dir",
-        default=str(DEFAULT_BASEMAPS_DIR),
-        help="Basemap directory for --pair mode (default: data/Basemaps).",
-    )
-    ap.add_argument(
-        "--out-root",
-        default=str(DEFAULT_OUTPUT_ROOT),
-        help="Default output root when --out-dir is not passed.",
-    )
-
-    ap.add_argument(
-        "--tile-size", type=int, default=512,
-        help="Correlation tile size in pixels (default: 512).",
-    )
-    ap.add_argument(
-        "--pixel-size", type=float, default=None,
-        help="Comparison resolution in CRS units (metres). "
-             "Default: coarser of the two inputs.",
-    )
-    ap.add_argument(
-        "--target-epsg", type=int, default=None,
-        help="Optional projected EPSG code for comparison CRS (recommended when basemap is geographic).",
-    )
-    ap.add_argument(
-        "--min-correlation", type=float, default=0.3,
-        help="Minimum normalised correlation peak to accept a tile (default: 0.3).",
-    )
-    ap.add_argument(
-        "--max-shift-m", type=float, default=200.0,
-        help="Maximum displacement in metres to accept (default: 200).",
-    )
-
-    ap.add_argument("--dry-run", action="store_true", help="Log plan without processing.")
-
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description='Stage D1: Validate orthos before LSO delivery tiling.')
+    ap.add_argument('--orthos-dir', default=str(DEFAULT_ORTHOS_DIR), help='Directory with refined orthos.')
+    ap.add_argument('--ortho', action='append', default=[], help='Explicit ortho path (repeatable).')
+    ap.add_argument('--aoi-path', default=None, help='Optional AOI vector used for overlap checks.')
+    ap.add_argument('--aoi-layer', default=None, help='Optional AOI layer name.')
+    ap.add_argument('--out-dir', default=str(DEFAULT_OUT_DIR), help='Output directory for D1 reports.')
+    ap.add_argument('--basemap', default=None, help='Reference basemap raster for QC (TIFF/BigTIFF/JP2/ECW/IMG/VRT).')
+    ap.add_argument('--esri-basemap', action='store_true', default=False, help='Use ESRI World Imagery WMTS as QC reference basemap.')
+    ap.add_argument('--esri-url', default=DEFAULT_ESRI_WMTS, help='ESRI WMTS capabilities URL (used with --esri-basemap).')
+    ap.add_argument('--expected-epsg', type=int, default=2100, help='Expected projected CRS EPSG.')
+    ap.add_argument('--sample-max-size', type=int, default=1024, help='Downsample size for valid-fraction estimation.')
+    ap.add_argument('--max-rotation-abs', type=float, default=1e-7, help='Warn when |GT[2]| or |GT[4]| exceeds this.')
+    ap.add_argument('--min-valid-frac', type=float, default=0.01, help='Warn if valid fraction is below this threshold.')
+    ap.add_argument('--min-pixel-size', type=float, default=0.05, help='Warn if pixel size is below this value.')
+    ap.add_argument('--max-pixel-size', type=float, default=50.0, help='Warn if pixel size is above this value.')
+    ap.add_argument('--compute-ce90', dest='compute_ce90', action='store_true', default=True, help='Compute RMSE/CE90 using automatic dense matching.')
+    ap.add_argument('--no-compute-ce90', dest='compute_ce90', action='store_false', help='Disable RMSE/CE90 matching step.')
+    ap.add_argument('--qc-target-res-m', type=float, default=0.8, help='Target QC grid resolution in meters.')
+    ap.add_argument('--qc-max-shift-m', type=float, default=300.0, help='Maximum accepted displacement per match (meters).')
+    ap.add_argument('--qc-ratio-thresh', type=float, default=0.75, help='Lowe ratio test threshold for AKAZE matching.')
+    ap.add_argument('--qc-ransac-reproj', type=float, default=5.0, help='RANSAC reprojection threshold in pixels for geometric filtering.')
+    ap.add_argument('--qc-min-matches', type=int, default=20, help='Minimum matches to accept RMSE/CE90 as reliable.')
+    ap.add_argument('--qc-warn-ce90-m', type=float, default=25.0, help='Warn if CE90 exceeds this threshold (meters).')
     args = ap.parse_args(argv)
-    if bool(args.ortho) != bool(args.basemap):
-        ap.error("Provide both --ortho and --basemap together, or neither (use --pair mode).")
-    if not args.ortho and not args.pair:
-        ap.error("Provide either --ortho/--basemap or --pair.")
-    return args
 
+    orthos_dir = Path(args.orthos_dir).resolve()
+    out_dir = Path(args.out_dir).resolve()
+    basemap_path = Path(args.basemap).resolve() if args.basemap else None
+    esri_url = ''.join(str(args.esri_url or '').split()) if args.esri_basemap else None
+    explicit = [Path(p).resolve() for p in args.ortho]
 
-def main(argv: Sequence[str]) -> int:
-    args = parse_args(argv)
+    if basemap_path is not None and args.esri_basemap:
+        _err('Use either --basemap or --esri-basemap, not both.')
+        return 1
+    if args.esri_basemap and not esri_url:
+        _err('--esri-basemap was set but --esri-url is empty.')
+        return 1
 
-    results_asp_root = Path(args.results_asp_root).resolve()
-    basemaps_dir = Path(args.basemaps_dir).resolve()
-    out_root = Path(args.out_root).resolve()
+    _section('Stage D1 - Ortho Validation')
+    _ok(f'Orthos dir: {orthos_dir}')
+    _ok(f'Output dir: {out_dir}')
+    _ok(f'Expected CRS: EPSG:{args.expected_epsg}')
+    _ok(f'Compute CE90/RMSE: {args.compute_ce90}')
+    if args.expected_epsg != 2100:
+        _warn(f'Expected EPSG set to {args.expected_epsg}. Requested target is EPSG:2100.')
+    if args.esri_basemap:
+        _ok('QC basemap source: ESRI World Imagery WMTS')
+    if args.compute_ce90:
+        if basemap_path or args.esri_basemap:
+            ok, info = validate_basemap(basemap_path, esri_url)
+            if ok:
+                _ok(f'Reference basemap: {info}')
+            else:
+                _err(f'Basemap validation failed: {info}')
+                return 1
+        else:
+            _warn('No --basemap/--esri-basemap provided; CE90/RMSE will be skipped.')
 
-    try:
-        ortho_path, basemap_path, out_dir = resolve_inputs(
-            ortho_arg=args.ortho,
-            basemap_arg=args.basemap,
-            out_dir_arg=args.out_dir,
-            pair_arg=args.pair,
-            image_id_arg=args.image_id,
-            results_asp_root=results_asp_root,
-            basemaps_dir=basemaps_dir,
-            out_root=out_root,
+    ortho_paths = collect_orthos(orthos_dir, explicit)
+    if not ortho_paths:
+        _err('No orthos found to validate.')
+        return 1
+    _ok(f'Orthos to validate: {len(ortho_paths)}')
+
+    aoi_union = None
+    aoi_srs = None
+    if args.aoi_path:
+        aoi_path = Path(args.aoi_path).resolve()
+        if not aoi_path.is_file():
+            _err(f'AOI does not exist: {aoi_path}')
+            return 1
+        aoi_union, aoi_srs, aoi_descr = load_aoi_union(aoi_path, args.aoi_layer)
+        _ok(f'Loaded AOI: {aoi_descr}')
+
+    expected_srs = srs_from_epsg(args.expected_epsg)
+    matches_dir = out_dir / 'auto_qc_matches'
+
+    records: List[OrthoRecord] = []
+    footprints_expected: Dict[str, ogr.Geometry] = {}
+
+    for idx, p in enumerate(ortho_paths, start=1):
+        _step(f'[{idx}/{len(ortho_paths)}] Validate {p.name}')
+        issues: List[str] = []
+        warnings: List[str] = []
+
+        width = 0
+        height = 0
+        bands = 0
+        epsg = None
+        crs_name = ''
+        px = 0.0
+        py = 0.0
+        rot_x = 0.0
+        rot_y = 0.0
+        valid_frac = 0.0
+        aoi_frac = None
+        max_overlap = 0.0
+        qc_basemap_path = ''
+        qc_match_csv = ''
+        qc_match_xls = ''
+        qc_points_shp = ''
+        qc_match_count: Optional[int] = None
+        rmse_x_m: Optional[float] = None
+        rmse_y_m: Optional[float] = None
+        rmse_r_m: Optional[float] = None
+        ce90_m: Optional[float] = None
+
+        try:
+            ds = gdal.Open(str(p), gdal.GA_ReadOnly)
+            if ds is None:
+                raise RuntimeError('GDAL failed to open raster')
+
+            width = int(ds.RasterXSize)
+            height = int(ds.RasterYSize)
+            bands = int(ds.RasterCount)
+            if width <= 0 or height <= 0 or bands <= 0:
+                issues.append('Invalid raster dimensions or band count.')
+
+            gt = ds.GetGeoTransform(can_return_null=True)
+            if gt is None:
+                issues.append('Missing geotransform.')
+                gt = (0, 0, 0, 0, 0, 0)
+
+            proj = ds.GetProjectionRef() or ''
+            srs = srs_from_wkt(proj)
+            if srs is None:
+                issues.append('Missing CRS.')
+            else:
+                epsg = get_epsg_code(srs)
+                crs_name = srs.GetName() or ''
+
+            px = abs(float(gt[1]))
+            py = abs(float(gt[5]))
+            rot_x = float(gt[2])
+            rot_y = float(gt[4])
+
+            if px <= 0 or py <= 0:
+                issues.append('Pixel size is zero or negative.')
+
+            if abs(rot_x) > args.max_rotation_abs or abs(rot_y) > args.max_rotation_abs:
+                warnings.append(
+                    f'Non-negligible rotation/shear in geotransform (GT[2]={rot_x:.3e}, GT[4]={rot_y:.3e}).'
+                )
+
+            if px > 0 and (px < args.min_pixel_size or px > args.max_pixel_size):
+                warnings.append(
+                    f'Pixel size X out of expected range [{args.min_pixel_size}, {args.max_pixel_size}] m: {px:.4f}.'
+                )
+            if py > 0 and (py < args.min_pixel_size or py > args.max_pixel_size):
+                warnings.append(
+                    f'Pixel size Y out of expected range [{args.min_pixel_size}, {args.max_pixel_size}] m: {py:.4f}.'
+                )
+
+            if epsg is None:
+                warnings.append('CRS has no resolvable EPSG authority code.')
+            elif epsg != args.expected_epsg:
+                warnings.append(f'CRS EPSG mismatch: got {epsg}, expected {args.expected_epsg}.')
+
+            valid_frac = sample_valid_fraction(ds, max_size=args.sample_max_size)
+            if valid_frac < args.min_valid_frac:
+                warnings.append(
+                    f'Low valid-data fraction ({valid_frac:.4f} < {args.min_valid_frac:.4f}).'
+                )
+
+            if srs is not None and width > 0 and height > 0:
+                fp = geom_from_raster_bounds(gt, width, height)
+
+                try:
+                    fp_expected = transform_geom(fp, srs, expected_srs)
+                    if fp_expected is not None and not fp_expected.IsEmpty():
+                        footprints_expected[str(p)] = fp_expected
+                except Exception as ex:
+                    warnings.append(f'Failed to transform footprint to expected CRS: {ex}')
+
+                if aoi_union is not None and aoi_srs is not None:
+                    try:
+                        if srs.IsSame(aoi_srs):
+                            aoi_in_raster = aoi_union.Clone()
+                        else:
+                            aoi_in_raster = transform_geom(aoi_union, aoi_srs, srs)
+                        inter = fp.Intersection(aoi_in_raster)
+                        fp_area = fp.GetArea() if fp is not None else 0.0
+                        inter_area = inter.GetArea() if inter is not None and not inter.IsEmpty() else 0.0
+                        aoi_frac = (inter_area / fp_area) if fp_area > 0 else 0.0
+                        if inter_area <= 0.0:
+                            warnings.append(AOI_NO_OVERLAP_MSG)
+                            _warn(f'{p.name}: {AOI_NO_OVERLAP_MSG}')
+                    except Exception as ex:
+                        warnings.append(f'Could not evaluate AOI intersection: {ex}')
+            elif aoi_union is not None:
+                warnings.append('AOI intersection check skipped due to missing raster CRS.')
+
+        except Exception as ex:
+            issues.append(f'Open/read failure: {ex}')
+
+        rec = OrthoRecord(
+            name=p.name,
+            path=str(p),
+            status='FAIL',
+            accepted_for_tiling=False,
+            width=width,
+            height=height,
+            bands=bands,
+            epsg=epsg,
+            crs_name=crs_name,
+            pixel_size_x=px,
+            pixel_size_y=py,
+            rot_x=rot_x,
+            rot_y=rot_y,
+            valid_fraction=valid_frac,
+            aoi_intersection_fraction=aoi_frac,
+            max_overlap_fraction=max_overlap,
+            qc_basemap_path=qc_basemap_path,
+            qc_match_csv=qc_match_csv,
+            qc_match_xls=qc_match_xls,
+            qc_points_shp=qc_points_shp,
+            qc_match_count=qc_match_count,
+            rmse_x_m=rmse_x_m,
+            rmse_y_m=rmse_y_m,
+            rmse_r_m=rmse_r_m,
+            ce90_m=ce90_m,
+            issues=issues,
+            warnings=warnings,
+            recommended_action='',
         )
-    except Exception as exc:
-        _err(str(exc))
-        return 1
 
-    _section("Stage D1 - Resolved Inputs")
-    if args.pair:
-        _ok(f"Pair mode: {args.pair}")
-    _ok(f"Ortho: {ortho_path}")
-    _ok(f"Basemap: {basemap_path}")
-    _ok(f"Output dir: {out_dir}")
-    _ok(f"Basemaps dir: {basemaps_dir}")
+        if args.compute_ce90 and not rec.issues:
+            if basemap_path is None and not args.esri_basemap:
+                rec.warnings.append('No --basemap/--esri-basemap provided; CE90/RMSE skipped.')
+            else:
+                rec.qc_basemap_path = str(basemap_path) if basemap_path is not None else f'ESRI_World_Imagery_WMTS:{esri_url}'
+                safe_name = re.sub(r'[^A-Za-z0-9._-]+', '_', p.stem)
+                match_xls = (matches_dir / f'{safe_name}_auto_matches.xlsx').resolve()
+                points_shp = (matches_dir / f'{safe_name}_QC_Points.shp').resolve()
+                rec.qc_match_csv = ''
+                rec.qc_match_xls = str(match_xls)
+                rec.qc_points_shp = str(points_shp)
+                metrics, qc_err = compute_auto_qc_metrics(
+                    ortho_path=p,
+                    basemap_path=basemap_path,
+                    esri_url=esri_url,
+                    target_epsg=args.expected_epsg,
+                    aoi_union=aoi_union,
+                    aoi_srs=aoi_srs,
+                    max_shift_m=args.qc_max_shift_m,
+                    target_res_m=args.qc_target_res_m,
+                    ratio_thresh=args.qc_ratio_thresh,
+                    ransac_reproj=args.qc_ransac_reproj,
+                    out_matches_xls=match_xls,
+                    out_points_shp=points_shp,
+                )
+                if qc_err:
+                    rec.warnings.append(f'Auto QC failed: {qc_err}')
+                elif metrics is None:
+                    rec.warnings.append('Auto QC produced no metrics.')
+                else:
+                    rec.qc_match_count = int(round(float(metrics.get('match_count', 0.0))))
+                    rec.rmse_x_m = float(metrics.get('rmse_x_m', float('nan')))
+                    rec.rmse_y_m = float(metrics.get('rmse_y_m', float('nan')))
+                    rec.rmse_r_m = float(metrics.get('rmse_r_m', float('nan')))
+                    rec.ce90_m = float(metrics.get('ce90_m', float('nan')))
+                    if rec.qc_match_count < int(args.qc_min_matches):
+                        rec.warnings.append(
+                            f'Auto QC has low match count ({rec.qc_match_count} < {args.qc_min_matches}).'
+                        )
+                    if rec.ce90_m is not None and rec.ce90_m > float(args.qc_warn_ce90_m):
+                        rec.warnings.append(
+                            f'High CE90 ({rec.ce90_m:.2f} m > {args.qc_warn_ce90_m:.2f} m).'
+                        )
 
-    if not ortho_path.is_file():
-        _err(f"Ortho not found: {ortho_path}")
-        return 1
-    if not basemap_path.is_file():
-        _err(f"Basemap not found: {basemap_path}")
-        return 1
+        records.append(rec)
 
-    t0 = time.perf_counter()
-    try:
-        stats = run_validation(
-            ortho_path=ortho_path,
-            basemap_path=basemap_path,
-            out_dir=out_dir,
-            tile_size=args.tile_size,
-            target_pixel_size=args.pixel_size,
-            target_epsg=args.target_epsg,
-            min_correlation=args.min_correlation,
-            max_shift_m=args.max_shift_m,
-            dry_run=args.dry_run,
-        )
-    except Exception as exc:
-        _err(f"Validation failed: {exc}")
-        import traceback
-        traceback.print_exc()
-        return 1
+    _step('Computing pairwise overlap awareness')
+    for i in range(len(records)):
+        pi = records[i].path
+        gi = footprints_expected.get(pi)
+        if gi is None or gi.IsEmpty():
+            continue
+        ai = gi.GetArea()
+        if ai <= 0:
+            continue
+        best = 0.0
+        for j in range(len(records)):
+            if i == j:
+                continue
+            pj = records[j].path
+            gj = footprints_expected.get(pj)
+            if gj is None or gj.IsEmpty():
+                continue
+            aj = gj.GetArea()
+            if aj <= 0:
+                continue
+            inter = gi.Intersection(gj)
+            if inter is None or inter.IsEmpty():
+                continue
+            aij = inter.GetArea()
+            frac = aij / min(ai, aj)
+            if frac > best:
+                best = frac
+        records[i].max_overlap_fraction = float(best)
+        if best > 0.98:
+            records[i].warnings.append('Very high overlap with another ortho (>98%). Check duplicates.')
 
-    elapsed = time.perf_counter() - t0
-    _ok(f"Total runtime: {_format_duration(elapsed)}")
-    return 0
+    for r in records:
+        classify_record(r)
+
+    write_reports(out_dir, records, args.expected_epsg)
+
+    passed = sum(1 for r in records if r.status == 'PASS')
+    warned = sum(1 for r in records if r.status == 'WARN')
+    failed = sum(1 for r in records if r.status == 'FAIL')
+    accepted = sum(1 for r in records if r.accepted_for_tiling)
+    qc_done = [r for r in records if r.ce90_m is not None and r.rmse_r_m is not None]
+
+    _section('Stage D1 Complete')
+    _ok(f'PASS: {passed}')
+    _warn(f'WARN: {warned}')
+    if failed > 0:
+        _err(f'FAIL: {failed}')
+    else:
+        _ok('FAIL: 0')
+    _ok(f'Accepted for D2 tiling: {accepted}')
+    if qc_done:
+        ce90_vals = [float(r.ce90_m) for r in qc_done if r.ce90_m is not None]
+        rmse_vals = [float(r.rmse_r_m) for r in qc_done if r.rmse_r_m is not None]
+        _ok(f'Auto QC completed for: {len(qc_done)} ortho(s)')
+        _ok(f'Median CE90: {float(np.median(np.array(ce90_vals))):.3f} m')
+        _ok(f'Median RMSE_R: {float(np.median(np.array(rmse_vals))):.3f} m')
+    elif args.compute_ce90:
+        _warn('Auto QC did not produce CE90/RMSE metrics for any ortho.')
+
+    # Hard fail only if nothing is usable.
+    return 0 if accepted > 0 else 2
 
 
-if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+if __name__ == '__main__':
+    raise SystemExit(main())

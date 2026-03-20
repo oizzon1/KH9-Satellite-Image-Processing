@@ -33,6 +33,7 @@ python --version || true
 pip --version || true
 gdalinfo --version || true
 python -c "import matplotlib; print('matplotlib', matplotlib.__version__)" || true
+python -c "import cv2; print('opencv', cv2.__version__)" || true
 if gdalinfo --formats 2>/dev/null | grep -q "JP2OpenJPEG"; then
   echo "[OK]   GDAL JP2OpenJPEG driver is available"
 else

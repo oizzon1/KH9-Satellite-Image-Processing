@@ -24,7 +24,7 @@ Placeholder mode:
 Notes:
   - This orchestrator intentionally runs camera refinement only (no stereo/DEM final).
   - Auto pairing rejects same frame number pairs (e.g. A048-F048).
-  - All valid pairs are kept, sorted by overlap score.
+  - Auto pairing is one-to-one: each image is used at most once, selecting the highest-overlap pairs first.
   - For clean runs (default), outputs go directly in pair-name dirs.
     Use --testing for versioned runs (v1, v2, ...).
 
@@ -56,7 +56,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, TextIO, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, TextIO, Tuple
 
 import numpy as np
 import yaml
@@ -770,12 +770,10 @@ def run_mosaic_build(ctx: RunContext) -> None:
 
 
 def sync_aux_files(ctx: RunContext) -> None:
-    _section("Stage A5 - Sync Aux Files")
+    _section("Sync Aux Files")
     meta_dst = ctx.aux_root / "metadata"
-    fp_dst = ctx.aux_root / "initial_footprints"
     gcp_dst = ctx.aux_root / "GCPs"
     ensure_dir(meta_dst)
-    ensure_dir(fp_dst)
     ensure_dir(gcp_dst)
 
     metadata_src = ctx.metadata_src
@@ -792,22 +790,6 @@ def sync_aux_files(ctx: RunContext) -> None:
             shutil.copy2(p, dst)
             copied_meta += 1
         _ok(f"Metadata synced: {copied_meta} file(s) -> {meta_dst}")
-
-    mosaic_ids = discover_mosaic_ids(ctx.mosaics_root)
-    iterable_ids = tqdm(mosaic_ids, desc="Aux footprints", unit="image") if tqdm else mosaic_ids
-    copied = 0
-    for image_id in iterable_ids:
-        fp_dir = ctx.mosaics_root / image_id / "footprint"
-        shp = fp_dir / f"{image_id}_footprint.shp"
-        if not shp.is_file():
-            continue
-        for ext in [".shp", ".shx", ".dbf", ".prj", ".cpg"]:
-            src = shp.with_suffix(ext)
-            if src.is_file():
-                dst = fp_dst / f"{image_id}_footprint{ext}"
-                shutil.copy2(src, dst)
-        copied += 1
-    _ok(f"Initial footprints synced: {copied} image footprint set(s) -> {fp_dst}")
 
 
 # -----------------------------------------------------------------------------
@@ -857,7 +839,7 @@ def compute_auto_pairs(mosaics_root: Path) -> List[PairCandidate]:
     for image_id in iterable:
         geoms[image_id] = open_footprint_geom(mosaics_root, image_id)
 
-    pairs: List[PairCandidate] = []
+    candidates: List[PairCandidate] = []
     combos: List[Tuple[str, str]] = [(f, a) for f in f_ids for a in a_ids]
     iterable_combos = tqdm(combos, desc="Compute overlap", unit="pair") if tqdm else combos
     for f_id, a_id in iterable_combos:
@@ -879,7 +861,7 @@ def compute_auto_pairs(mosaics_root: Path) -> List[PairCandidate]:
         iou = inter_area / union if union > 0 else 0.0
         r1 = inter_area / a1 if a1 > 0 else 0.0
         r2 = inter_area / a2 if a2 > 0 else 0.0
-        pairs.append(
+        candidates.append(
             PairCandidate(
                 img1=f_id,
                 img2=a_id,
@@ -890,9 +872,32 @@ def compute_auto_pairs(mosaics_root: Path) -> List[PairCandidate]:
             )
         )
 
-    pairs.sort(key=lambda p: (p.overlap_iou, p.overlap_area), reverse=True)
-    _ok(f"Auto-pairing produced {len(pairs)} valid pair(s).")
-    return pairs
+    candidates.sort(key=lambda p: (p.overlap_iou, p.overlap_area), reverse=True)
+
+    selected: List[PairCandidate] = []
+    used_f: Set[str] = set()
+    used_a: Set[str] = set()
+    for p in candidates:
+        if p.img1 in used_f or p.img2 in used_a:
+            continue
+        selected.append(p)
+        used_f.add(p.img1)
+        used_a.add(p.img2)
+        if len(used_f) == len(f_ids) or len(used_a) == len(a_ids):
+            break
+
+    unpaired_f = [iid for iid in sorted(f_ids) if iid not in used_f]
+    unpaired_a = [iid for iid in sorted(a_ids) if iid not in used_a]
+    if unpaired_f:
+        _warn(f"Unpaired F images ({len(unpaired_f)}): {', '.join(unpaired_f)}")
+    if unpaired_a:
+        _warn(f"Unpaired A images ({len(unpaired_a)}): {', '.join(unpaired_a)}")
+
+    _ok(
+        f"Auto-pairing selected {len(selected)} one-to-one pair(s) "
+        f"from {len(candidates)} valid candidate(s)."
+    )
+    return selected
 
 
 def write_pair_config(path: Path, pairs: List[PairCandidate]) -> None:
@@ -903,6 +908,7 @@ def write_pair_config(path: Path, pairs: List[PairCandidate]) -> None:
         "rules": {
             "reject_same_frame_number": True,
             "camera_combo": "F-A only",
+            "selection": "one_to_one_greedy",
             "sort_order": "overlap_iou desc, overlap_area desc",
         },
         "pairs": [
@@ -1129,7 +1135,6 @@ def derive_tile_corners_from_mosaic(
     full_corners = None
     for source, getter in [
         ("metadata", lambda: corners_from_metadata(ctx.aux_root / "metadata", image_id)),
-        ("initial_footprints", lambda: corners_from_initial_footprint(ctx.aux_root / "initial_footprints", image_id)),
         (
             DEFAULT_IM_FP_FROM_META_DIRNAME,
             lambda: corners_from_initial_footprint(ctx.aux_root / DEFAULT_IM_FP_FROM_META_DIRNAME, image_id),
@@ -1347,7 +1352,6 @@ def resolve_corners_for_image(ctx: RunContext, image_id: str, out_file: Path) ->
         ("for_footprint_refinement tfwx+aux.xml", lambda: corners_from_refinement_georef(image_id, ctx.mosaics_root)),
         ("aux_files/corners", lambda: corners_from_corners_dir(ctx.aux_root, image_id)),
         ("aux_files/metadata", lambda: corners_from_metadata(ctx.aux_root / "metadata", image_id)),
-        ("aux_files/initial_footprints", lambda: corners_from_initial_footprint(ctx.aux_root / "initial_footprints", image_id)),
         (
             f"aux_files/{DEFAULT_IM_FP_FROM_META_DIRNAME}",
             lambda: corners_from_initial_footprint(ctx.aux_root / DEFAULT_IM_FP_FROM_META_DIRNAME, image_id),
@@ -2107,6 +2111,63 @@ def run_mapproject(
     run_cmd(cmd, dry_run=dry_run)
 
 
+def generate_val_quicklook(
+    val_tif: Path,
+    *,
+    max_width: int = 1200,
+    dry_run: bool = False,
+) -> Optional[Path]:
+    """Create a small georeferenced JPEG quicklook from a mapproject validation TIF.
+
+    Output is placed next to the input with ``_ql.jpg`` suffix.  The quicklook
+    preserves the geotransform and CRS so it can be opened directly in a GIS.
+    Returns the output path, or *None* on skip / error.
+    """
+    if dry_run or not val_tif.is_file():
+        return None
+    out = val_tif.with_name(val_tif.stem + "_ql.jpg")
+    if out.is_file():
+        return out  # already exists
+    try:
+        ds = gdal.Open(str(val_tif), gdal.GA_ReadOnly)
+        if ds is None:
+            return None
+        src_w = ds.RasterXSize
+        ds = None
+        if src_w <= max_width:
+            pct = 100
+        else:
+            pct = max(1, int(round(max_width / src_w * 100)))
+        run_cmd([
+            "gdal_translate", "-q",
+            "-of", "JPEG",
+            "-co", "QUALITY=75",
+            "-outsize", f"{pct}%", f"{pct}%",
+            str(val_tif), str(out),
+        ], dry_run=False)
+        if out.is_file():
+            _ok(f"Quicklook: {out.name} ({pct}% scale)")
+        return out if out.is_file() else None
+    except Exception as exc:
+        _warn(f"Quicklook generation failed for {val_tif.name}: {exc}")
+        return None
+
+
+def generate_val_quicklooks(
+    val_dir: Path,
+    *,
+    max_width: int = 1200,
+    dry_run: bool = False,
+) -> None:
+    """Generate quicklooks for all .tif in a validation directory."""
+    if dry_run or not val_dir.is_dir():
+        return
+    for tif in sorted(val_dir.glob("*.tif")):
+        if tif.stem.endswith("_ql"):
+            continue
+        generate_val_quicklook(tif, max_width=max_width, dry_run=dry_run)
+
+
 # -----------------------------------------------------------------------------
 # Stereo + dem2gcp pipeline (between BA pass1 and pass2)
 # -----------------------------------------------------------------------------
@@ -2150,6 +2211,47 @@ def run_stereo_pass1(
         str(ref_dem),
     ]
     run_cmd(cmd, dry_run=dry_run)
+
+
+def _get_valid_data_extent(path: Path) -> Optional[Tuple[float, float, float, float]]:
+    """Return (xmin, ymin, xmax, ymax) covering only valid (non-nodata) pixels.
+
+    Uses GDAL to scan the raster band for the bounding box of valid data.
+    Returns None if the raster has no valid pixels.
+    """
+    ds = gdal.Open(str(path), gdal.GA_ReadOnly)
+    if ds is None:
+        return None
+    band = ds.GetRasterBand(1)
+    nd = band.GetNoDataValue()
+    gt = ds.GetGeoTransform()
+    w, h = ds.RasterXSize, ds.RasterYSize
+
+    # Read the full band as an array and find the valid-data pixel bbox
+    arr = band.ReadAsArray()
+    ds = None
+    if arr is None:
+        return None
+
+    if nd is not None:
+        valid = ~np.isnan(arr) & (arr != nd)
+    else:
+        valid = ~np.isnan(arr)
+
+    rows, cols = np.where(valid)
+    if len(rows) == 0:
+        return None
+
+    r0, r1 = int(rows.min()), int(rows.max()) + 1
+    c0, c1 = int(cols.min()), int(cols.max()) + 1
+
+    # Convert pixel bbox to geo coords
+    xmin = gt[0] + c0 * gt[1]
+    xmax = gt[0] + c1 * gt[1]
+    ymax = gt[3] + r0 * gt[5]
+    ymin = gt[3] + r1 * gt[5]
+
+    return (min(xmin, xmax), min(ymin, ymax), max(xmin, xmax), max(ymin, ymax))
 
 
 def run_dem2gcp_pipeline(
@@ -2219,18 +2321,47 @@ def run_dem2gcp_pipeline(
         str(ref_regrid), str(ref_hill),
     ], dry_run=dry_run)
 
+    # Step 3b: Crop hillshades to valid-data extent of the warped DEM.
+    # The warped DEM often covers only a fraction of the grid (e.g. 12%),
+    # leaving vast nodata regions where the correlator wastes IP budget.
+    if not dry_run:
+        valid_ext = _get_valid_data_extent(warped_dem)
+        if valid_ext is not None:
+            vx0, vy0, vx1, vy1 = valid_ext
+            _step(f"Crop hillshades to valid-data extent ({vx1-vx0:.0f}×{vy1-vy0:.0f} m)")
+            warped_hill_crop = dem2gcp_dir / "warped_hill_crop.tif"
+            ref_hill_crop = dem2gcp_dir / "ref_hill_crop.tif"
+            for src, dst in [(warped_hill, warped_hill_crop), (ref_hill, ref_hill_crop)]:
+                run_cmd([
+                    "gdal_translate", "-q",
+                    "-projwin", str(vx0), str(vy1), str(vx1), str(vy0),
+                    str(src), str(dst),
+                ], dry_run=False)
+            if warped_hill_crop.is_file() and ref_hill_crop.is_file():
+                warped_hill = warped_hill_crop
+                ref_hill = ref_hill_crop
+                _ok("Hillshades cropped to valid-data extent")
+            else:
+                _warn("Crop failed; using full hillshades")
+
     # Step 4: Correlator-mode stereo (hillshade disparity)
     warp_prefix = dem2gcp_dir / "warp" / "run"
     ensure_dir(warp_prefix.parent)
     _step("correlator-mode stereo (hillshade pair → disparity)")
-    run_cmd([
-        "parallel_stereo",
-        "--correlator-mode",
-        "--stereo-algorithm", "asp_mgm",
-        "--subpixel-mode", "9",
-        str(warped_hill), str(ref_hill),
-        str(warp_prefix),
-    ], dry_run=dry_run)
+    try:
+        run_cmd([
+            "parallel_stereo",
+            "--correlator-mode",
+            "--stereo-algorithm", "asp_mgm",
+            "--subpixel-mode", "9",
+            "--ip-per-tile", "500",
+            "--min-num-ip", "5",
+            str(warped_hill), str(ref_hill),
+            str(warp_prefix),
+        ], dry_run=dry_run)
+    except subprocess.CalledProcessError as exc:
+        _warn(f"Correlator stereo failed (exit {exc.returncode}) — skipping dem2gcp")
+        return None
 
     disp_file = Path(f"{warp_prefix}-F.tif")
     if not dry_run and not disp_file.is_file():
@@ -2258,7 +2389,11 @@ def run_dem2gcp_pipeline(
     ]
     if max_disp > 0:
         cmd.extend(["--max-disp", str(max_disp)])
-    run_cmd(cmd, dry_run=dry_run)
+    try:
+        run_cmd(cmd, dry_run=dry_run)
+    except subprocess.CalledProcessError as exc:
+        _warn(f"dem2gcp failed (exit {exc.returncode}) — skipping dense GCPs")
+        return None
 
     if not dry_run and not is_nonempty_file(out_gcp):
         _warn("dem2gcp produced no GCPs")
@@ -3181,9 +3316,15 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
     _ok(f"ASP output dir: {paths.asp_dir}")
     _ok(f"RPC output dir: {paths.rpc_dir}")
     pair_done_stamp = paths.report_dir / "PAIR_PIPELINE_DONE.txt"
-    if ctx.args.stage_scope != "postprocessing_only" and ctx.args.resume and is_nonempty_file(pair_done_stamp):
-        _ok(f"Resume: pair already completed ({pair_done_stamp})")
-        return True
+    processing_done_stamp = paths.report_dir / "PAIR_PROCESSING_DONE.txt"
+    if ctx.args.stage_scope != "postprocessing_only" and ctx.args.resume:
+        # Accept PAIR_PROCESSING_DONE when running processing_only scope
+        if is_nonempty_file(pair_done_stamp):
+            _ok(f"Resume: pair already completed ({pair_done_stamp})")
+            return True
+        if ctx.args.stage_scope == "processing_only" and is_nonempty_file(processing_done_stamp):
+            _ok(f"Resume: pair processing already completed ({processing_done_stamp})")
+            return True
 
     full1, sub1 = get_mosaic_paths(img1, ctx.mosaics_root)
     full2, sub2 = get_mosaic_paths(img2, ctx.mosaics_root)
@@ -3282,6 +3423,7 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
         _step("mapproject - val0")
         run_mapproject(ref_blur, sub1, init1, map0_1, epsg, ctx.args.map_tr, dry_run=ctx.args.dry_run)
         run_mapproject(ref_blur, sub2, init2, map0_2, epsg, ctx.args.map_tr, dry_run=ctx.args.dry_run)
+    generate_val_quicklooks(paths.val0_dir, dry_run=ctx.args.dry_run)
 
     # GCP selection: corner GCPs (high sigma) + measured GCPs (low sigma) if available.
     # Post-translate (--post-translate) corrects absolute position after BA.
@@ -3350,6 +3492,7 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
         _step("mapproject - val1")
         run_mapproject(ref_blur, sub1, ref1_p1, map1_1, epsg, ctx.args.map_tr, dry_run=ctx.args.dry_run)
         run_mapproject(ref_blur, sub2, ref2_p1, map1_2, epsg, ctx.args.map_tr, dry_run=ctx.args.dry_run)
+    generate_val_quicklooks(paths.val1_dir, dry_run=ctx.args.dry_run)
 
     # ══════════════════════════════════════════════════════════════════════════
     # BA pass2 — extrinsics-only with camera-weight (anchors absolute position)
@@ -3406,6 +3549,7 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
         _step("mapproject - val2")
         run_mapproject(ref_blur, sub1, ref1_p2, map2_1, epsg, ctx.args.map_tr, dry_run=ctx.args.dry_run)
         run_mapproject(ref_blur, sub2, ref2_p2, map2_2, epsg, ctx.args.map_tr, dry_run=ctx.args.dry_run)
+    generate_val_quicklooks(paths.val2_dir, dry_run=ctx.args.dry_run)
 
     # ══════════════════════════════════════════════════════════════════════════
     # Post-translate: correct absolute position BEFORE dem2gcp so that the
@@ -3440,6 +3584,7 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
             _step("mapproject - post-translate validation (val_pt)")
             run_mapproject(ref_blur, sub1, ref1_p2, val_t1, epsg, ctx.args.map_tr, dry_run=ctx.args.dry_run)
             run_mapproject(ref_blur, sub2, ref2_p2, val_t2, epsg, ctx.args.map_tr, dry_run=ctx.args.dry_run)
+            generate_val_quicklooks(paths.val_pt_dir, dry_run=ctx.args.dry_run)
         else:
             _warn("Post-translate: could not compute offset. Cameras unchanged.")
         # Clean up tmp
@@ -3455,47 +3600,58 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
     # ══════════════════════════════════════════════════════════════════════════
     dem2gcp_gcp = paths.dem2gcp_dir / "dem2gcp.gcp"
     gcp_files_pass3 = list(gcp_files)  # copy: pass3 may get extra dem2gcp GCPs
+    dem2gcp_failed = False
     if ctx.args.use_dem2gcp:
         stereo_prefix = paths.stereo_pass2_dir / "run"
         if ctx.args.resume and is_nonempty_file(dem2gcp_gcp):
             _ok(f"Resume: reuse dem2gcp GCP file ({dem2gcp_gcp.name})")
         else:
-            # Stereo with pass2 cameras + val2 mapprojected images
-            stereo_pc = Path(f"{stereo_prefix}-PC.tif")
-            if ctx.args.resume and stereo_pc.is_file():
-                _ok("Resume: reuse pass2 stereo point cloud")
-            else:
-                run_stereo_pass1(
-                    map1=map2_1, map2=map2_2,
+            try:
+                # Stereo with pass2 cameras + val2 mapprojected images
+                stereo_pc = Path(f"{stereo_prefix}-PC.tif")
+                if ctx.args.resume and stereo_pc.is_file():
+                    _ok("Resume: reuse pass2 stereo point cloud")
+                else:
+                    run_stereo_pass1(
+                        map1=map2_1, map2=map2_2,
+                        sub1=sub1, sub2=sub2,
+                        cam1=ref1_p2, cam2=ref2_p2,
+                        ref_dem=ref_blur,
+                        out_prefix=stereo_prefix,
+                        num_matches_from_disp=ctx.args.dem2gcp_num_matches,
+                        dry_run=ctx.args.dry_run,
+                    )
+
+                # point2dem + hillshade + correlator stereo + dem2gcp
+                dem_tr = ctx.args.dem2gcp_dem_tr or ctx.args.map_tr
+                result = run_dem2gcp_pipeline(
+                    stereo_prefix=stereo_prefix,
+                    ba_prefix=ba2_prefix,
                     sub1=sub1, sub2=sub2,
                     cam1=ref1_p2, cam2=ref2_p2,
-                    ref_dem=ref_blur,
-                    out_prefix=stereo_prefix,
-                    num_matches_from_disp=ctx.args.dem2gcp_num_matches,
+                    ref_utm=ref_utm,
+                    dem2gcp_dir=paths.dem2gcp_dir,
+                    epsg=epsg,
+                    dem_tr=dem_tr,
+                    max_num_gcp=ctx.args.dem2gcp_max_gcp,
+                    gcp_sigma=ctx.args.dem2gcp_gcp_sigma,
+                    max_disp=ctx.args.dem2gcp_max_disp,
                     dry_run=ctx.args.dry_run,
                 )
-
-            # point2dem + hillshade + correlator stereo + dem2gcp
-            dem_tr = ctx.args.dem2gcp_dem_tr or ctx.args.map_tr
-            result = run_dem2gcp_pipeline(
-                stereo_prefix=stereo_prefix,
-                ba_prefix=ba2_prefix,
-                sub1=sub1, sub2=sub2,
-                cam1=ref1_p2, cam2=ref2_p2,
-                ref_utm=ref_utm,
-                dem2gcp_dir=paths.dem2gcp_dir,
-                epsg=epsg,
-                dem_tr=dem_tr,
-                max_num_gcp=ctx.args.dem2gcp_max_gcp,
-                gcp_sigma=ctx.args.dem2gcp_gcp_sigma,
-                max_disp=ctx.args.dem2gcp_max_disp,
-                dry_run=ctx.args.dry_run,
-            )
-            if result is not None:
-                dem2gcp_gcp = result
+                if result is not None:
+                    dem2gcp_gcp = result
+                else:
+                    dem2gcp_failed = True
+                    _warn("dem2gcp pipeline returned no GCPs — will skip pass3 and use post-translate cameras")
+            except subprocess.CalledProcessError as exc:
+                dem2gcp_failed = True
+                _warn(
+                    f"⚠️  dem2gcp stereo/pipeline failed (exit {exc.returncode}). "
+                    "Skipping pass3. Will proceed with post-translate cameras for RPC generation."
+                )
 
         # Add dem2gcp GCPs for pass3
-        if is_nonempty_file(dem2gcp_gcp) and dem2gcp_gcp not in gcp_files_pass3:
+        if not dem2gcp_failed and is_nonempty_file(dem2gcp_gcp) and dem2gcp_gcp not in gcp_files_pass3:
             gcp_files_pass3.append(dem2gcp_gcp)
             _ok(f"dem2gcp GCPs added for pass3: {dem2gcp_gcp.name}")
 
@@ -3507,7 +3663,7 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
     ref1_p3_copy = paths.cam_dir / f"{img1}_sub16_refined_pass3.tsai"
     ref2_p3_copy = paths.cam_dir / f"{img2}_sub16_refined_pass3.tsai"
 
-    if ctx.args.use_dem2gcp:
+    if ctx.args.use_dem2gcp and not dem2gcp_failed:
         if ctx.args.resume and is_nonempty_file(ref1_p3_copy) and is_nonempty_file(ref2_p3_copy):
             ref1_p3 = ref1_p3_copy
             ref2_p3 = ref2_p3_copy
@@ -3550,10 +3706,16 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
             _step("mapproject - val3")
             run_mapproject(ref_blur, sub1, ref1_p3, map3_1, epsg, ctx.args.map_tr, dry_run=ctx.args.dry_run)
             run_mapproject(ref_blur, sub2, ref2_p3, map3_2, epsg, ctx.args.map_tr, dry_run=ctx.args.dry_run)
+        generate_val_quicklooks(paths.val3_dir, dry_run=ctx.args.dry_run)
 
         # Use pass3 cameras as final
         ref1_final = ref1_p3
         ref2_final = ref2_p3
+    elif dem2gcp_failed:
+        # dem2gcp failed: skip pass3, use pass2 (post-translate) cameras as final
+        _warn("⚠️  dem2gcp failed — using pass2 (post-translate) cameras as final")
+        ref1_final = ref1_p2
+        ref2_final = ref2_p2
     else:
         # No dem2gcp: pass2 cameras are final
         ref1_final = ref1_p2
@@ -3561,7 +3723,7 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
 
     # BA report (covers all passes that ran)
     report_md = paths.report_dir / "BA_REPORT.md"
-    ba3_prefix_for_report = ba3_prefix if ctx.args.use_dem2gcp else None
+    ba3_prefix_for_report = ba3_prefix if (ctx.args.use_dem2gcp and not dem2gcp_failed) else None
     if not ctx.args.dry_run and (not (ctx.args.resume and is_nonempty_file(report_md))):
         write_ba_report(report_md, pair_name, ba1_prefix, ba2_prefix, gcp_files, epsg,
                         pass3_prefix=ba3_prefix_for_report, gcp_files_pass3=gcp_files_pass3)
@@ -3586,7 +3748,10 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
         if not ctx.args.dry_run:
             processing_done = paths.report_dir / "PAIR_PROCESSING_DONE.txt"
             processing_done.write_text(
-                f"pair={pair_name}\ncompleted_at={datetime.now().isoformat()}\n",
+                f"pair={pair_name}\n"
+                f"completed_at={datetime.now().isoformat()}\n"
+                f"dem2gcp_failed={dem2gcp_failed}\n"
+                f"final_cameras=pass{'2_post_translate' if dem2gcp_failed else '3' if (ctx.args.use_dem2gcp and not dem2gcp_failed) else '2'}\n",
                 encoding="utf-8",
             )
         _ok("Stage scope processing_only: skipping RPC/NITF generation stage.")
@@ -3759,9 +3924,14 @@ def process_pair_tiles(ctx: RunContext, pair: PairCandidate) -> bool:
     _ok(f"RPC output dir: {paths.rpc_dir}")
 
     pair_done_stamp = paths.report_dir / "PAIR_TILE_PIPELINE_DONE.txt"
-    if ctx.args.stage_scope != "postprocessing_only" and ctx.args.resume and is_nonempty_file(pair_done_stamp):
-        _ok(f"Resume: tile pair already completed ({pair_done_stamp})")
-        return True
+    processing_done_stamp = paths.report_dir / "PAIR_TILE_PROCESSING_DONE.txt"
+    if ctx.args.stage_scope != "postprocessing_only" and ctx.args.resume:
+        if is_nonempty_file(pair_done_stamp):
+            _ok(f"Resume: tile pair already completed ({pair_done_stamp})")
+            return True
+        if ctx.args.stage_scope == "processing_only" and is_nonempty_file(processing_done_stamp):
+            _ok(f"Resume: tile pair processing already completed ({processing_done_stamp})")
+            return True
 
     full1, sub1 = get_mosaic_paths(img1, ctx.mosaics_root)
     full2, sub2 = get_mosaic_paths(img2, ctx.mosaics_root)
@@ -4451,6 +4621,13 @@ def resolve_pairs(ctx: RunContext) -> List[PairCandidate]:
         _ok(f"Manual pair selected: {img1} {img2}")
         return [PairCandidate(img1=img1, img2=img2, overlap_area=0.0, overlap_ratio1=0.0, overlap_ratio2=0.0, overlap_iou=0.0)]
 
+    if a.auto_pairing:
+        _warn("⚠️ --auto-pairing enabled. Recomputing one-to-one pairs from mosaics.")
+        pairs = compute_auto_pairs(ctx.mosaics_root)
+        write_pair_config(ctx.pair_config, pairs)
+        _ok(f"Auto-pairing wrote config: {ctx.pair_config}")
+        return [p for p in pairs if p.enabled]
+
     if ctx.pair_config.is_file():
         _warn("⚠️ pair_config.yaml found. Using imagery pairing according to this file")
         _ok(f"Loading enabled pairs from config: {ctx.pair_config}")
@@ -4549,7 +4726,7 @@ def run_mosaic_pipeline(ctx: RunContext) -> None:
                 lines=["Skipping preprocess stages (--skip-preprocess)."],
             )
 
-        _run_stage("A5_sync_aux", "Stage A5 - Sync Aux Files", lambda: sync_aux_files(ctx))
+        _run_stage("sync_aux", "Sync Aux Files", lambda: sync_aux_files(ctx))
         pairs = _run_stage("B1_pairing", "Stage B1 - Pair Selection", lambda: resolve_pairs(ctx))
         known_image_ids.update(discover_pipeline_image_ids(ctx, pairs=pairs))
         if not pairs:

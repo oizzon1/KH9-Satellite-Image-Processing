@@ -6,5 +6,6 @@ dependencies:
   - pip
   - gdal
   - libgdal-jp2openjpeg
+  - opencv
   - pip:
       - -r requirements.txt

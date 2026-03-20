@@ -24,7 +24,7 @@ Placeholder mode:
 Notes:
   - This orchestrator intentionally runs camera refinement only (no stereo/DEM final).
   - Auto pairing rejects same frame number pairs (e.g. A048-F048).
-  - All valid pairs are kept, sorted by overlap score.
+  - Auto pairing is one-to-one: each image is used at most once, selecting the highest-overlap pairs first.
   - For clean runs (default), outputs go directly in pair-name dirs.
     Use --testing for versioned runs (v1, v2, ...).
 
@@ -56,7 +56,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, TextIO, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, TextIO, Tuple
 
 import numpy as np
 import yaml
@@ -661,12 +661,10 @@ def run_mosaic_build(ctx: RunContext) -> None:
 
 
 def sync_aux_files(ctx: RunContext) -> None:
-    _section("Stage A5 - Sync Aux Files")
+    _section("Sync Aux Files")
     meta_dst = ctx.aux_root / "metadata"
-    fp_dst = ctx.aux_root / "initial_footprints"
     gcp_dst = ctx.aux_root / "GCPs"
     ensure_dir(meta_dst)
-    ensure_dir(fp_dst)
     ensure_dir(gcp_dst)
 
     metadata_src = ctx.metadata_src
@@ -683,22 +681,6 @@ def sync_aux_files(ctx: RunContext) -> None:
             shutil.copy2(p, dst)
             copied_meta += 1
         _ok(f"Metadata synced: {copied_meta} file(s) -> {meta_dst}")
-
-    mosaic_ids = discover_mosaic_ids(ctx.mosaics_root)
-    iterable_ids = tqdm(mosaic_ids, desc="Aux footprints", unit="image") if tqdm else mosaic_ids
-    copied = 0
-    for image_id in iterable_ids:
-        fp_dir = ctx.mosaics_root / image_id / "footprint"
-        shp = fp_dir / f"{image_id}_footprint.shp"
-        if not shp.is_file():
-            continue
-        for ext in [".shp", ".shx", ".dbf", ".prj", ".cpg"]:
-            src = shp.with_suffix(ext)
-            if src.is_file():
-                dst = fp_dst / f"{image_id}_footprint{ext}"
-                shutil.copy2(src, dst)
-        copied += 1
-    _ok(f"Initial footprints synced: {copied} image footprint set(s) -> {fp_dst}")
 
 
 # -----------------------------------------------------------------------------
@@ -748,7 +730,7 @@ def compute_auto_pairs(mosaics_root: Path) -> List[PairCandidate]:
     for image_id in iterable:
         geoms[image_id] = open_footprint_geom(mosaics_root, image_id)
 
-    pairs: List[PairCandidate] = []
+    candidates: List[PairCandidate] = []
     combos: List[Tuple[str, str]] = [(f, a) for f in f_ids for a in a_ids]
     iterable_combos = tqdm(combos, desc="Compute overlap", unit="pair") if tqdm else combos
     for f_id, a_id in iterable_combos:
@@ -770,7 +752,7 @@ def compute_auto_pairs(mosaics_root: Path) -> List[PairCandidate]:
         iou = inter_area / union if union > 0 else 0.0
         r1 = inter_area / a1 if a1 > 0 else 0.0
         r2 = inter_area / a2 if a2 > 0 else 0.0
-        pairs.append(
+        candidates.append(
             PairCandidate(
                 img1=f_id,
                 img2=a_id,
@@ -781,9 +763,32 @@ def compute_auto_pairs(mosaics_root: Path) -> List[PairCandidate]:
             )
         )
 
-    pairs.sort(key=lambda p: (p.overlap_iou, p.overlap_area), reverse=True)
-    _ok(f"Auto-pairing produced {len(pairs)} valid pair(s).")
-    return pairs
+    candidates.sort(key=lambda p: (p.overlap_iou, p.overlap_area), reverse=True)
+
+    selected: List[PairCandidate] = []
+    used_f: Set[str] = set()
+    used_a: Set[str] = set()
+    for p in candidates:
+        if p.img1 in used_f or p.img2 in used_a:
+            continue
+        selected.append(p)
+        used_f.add(p.img1)
+        used_a.add(p.img2)
+        if len(used_f) == len(f_ids) or len(used_a) == len(a_ids):
+            break
+
+    unpaired_f = [iid for iid in sorted(f_ids) if iid not in used_f]
+    unpaired_a = [iid for iid in sorted(a_ids) if iid not in used_a]
+    if unpaired_f:
+        _warn(f"Unpaired F images ({len(unpaired_f)}): {', '.join(unpaired_f)}")
+    if unpaired_a:
+        _warn(f"Unpaired A images ({len(unpaired_a)}): {', '.join(unpaired_a)}")
+
+    _ok(
+        f"Auto-pairing selected {len(selected)} one-to-one pair(s) "
+        f"from {len(candidates)} valid candidate(s)."
+    )
+    return selected
 
 
 def write_pair_config(path: Path, pairs: List[PairCandidate]) -> None:
@@ -794,6 +799,7 @@ def write_pair_config(path: Path, pairs: List[PairCandidate]) -> None:
         "rules": {
             "reject_same_frame_number": True,
             "camera_combo": "F-A only",
+            "selection": "one_to_one_greedy",
             "sort_order": "overlap_iou desc, overlap_area desc",
         },
         "pairs": [
@@ -1053,7 +1059,6 @@ def resolve_corners_for_image(ctx: RunContext, image_id: str, out_file: Path) ->
     corner_sources = [
         ("for_footprint_refinement tfwx+aux.xml", lambda: corners_from_refinement_georef(image_id, ctx.mosaics_root)),
         ("aux_files/metadata", lambda: corners_from_metadata(ctx.aux_root / "metadata", image_id)),
-        ("aux_files/initial_footprints", lambda: corners_from_initial_footprint(ctx.aux_root / "initial_footprints", image_id)),
         (
             f"aux_files/{DEFAULT_IM_FP_FROM_META_DIRNAME}",
             lambda: corners_from_initial_footprint(ctx.aux_root / DEFAULT_IM_FP_FROM_META_DIRNAME, image_id),
@@ -2806,6 +2811,13 @@ def resolve_pairs(ctx: RunContext) -> List[PairCandidate]:
         _ok(f"Manual pair selected: {img1} {img2}")
         return [PairCandidate(img1=img1, img2=img2, overlap_area=0.0, overlap_ratio1=0.0, overlap_ratio2=0.0, overlap_iou=0.0)]
 
+    if a.auto_pairing:
+        _warn("⚠️ --auto-pairing enabled. Recomputing one-to-one pairs from mosaics.")
+        pairs = compute_auto_pairs(ctx.mosaics_root)
+        write_pair_config(ctx.pair_config, pairs)
+        _ok(f"Auto-pairing wrote config: {ctx.pair_config}")
+        return [p for p in pairs if p.enabled]
+
     if ctx.pair_config.is_file():
         _warn("⚠️ pair_config.yaml found. Using imagery pairing according to this file")
         _ok(f"Loading enabled pairs from config: {ctx.pair_config}")
@@ -2901,7 +2913,7 @@ def run_mosaic_pipeline(ctx: RunContext) -> None:
                 lines=["Skipping preprocess stages (--skip-preprocess)."],
             )
 
-        _run_stage("A5_sync_aux", "Stage A5 - Sync Aux Files", lambda: sync_aux_files(ctx))
+        _run_stage("sync_aux", "Sync Aux Files", lambda: sync_aux_files(ctx))
         pairs = _run_stage("B1_pairing", "Stage B1 - Pair Selection", lambda: resolve_pairs(ctx))
         known_image_ids.update(discover_pipeline_image_ids(ctx, pairs=pairs))
         if not pairs:

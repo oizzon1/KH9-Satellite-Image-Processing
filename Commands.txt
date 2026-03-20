@@ -63,3 +63,25 @@ RPC Refinement
   --img-id D3C1213-200366F027 --img-id D3C1213-200366A028 \
   --order 2
   
+
+  Check the whole process. We need to batch process all mosaics. I want optimization, regarding storage space. Investigate and propose a solid strategy, so that
+  pipeline can succesfully process all mosaics, without failure due to disk space. List what needs to be deleted, and space to be released back in windows, from
+  wsl, while maintaining crucial elements for the pipeline. No changes yet. Report a thorough plan
+
+source /home/developer/miniconda3/etc/profile.d/conda.sh && conda activate kh_processing_env && export PROJ_DATA="$CONDA_PREFIX/share/proj" \
+GDAL_DATA="$CONDA_PREFIX/share/gdal" && unset PROJ_LIB && python kh_modules/kh_processing_module/stage_b1_pair_selection.py --mode mosaic \
+--skip-preprocess --stage-scope pair_selection_only --auto-pairing --pairs-out-json results_kh_derivatives/results_ASP/_pipeline_logs/pairs_all.json
+
+
+-------------------------
+Ortho postprocessing
+-------------------------
+python kh_modules/kh_ortho_postprocessing/stage_d2_lso_tiling.py --aoi-path /home/developer/KH_Sat_Imgery_Processing/data/aoi/Pella_Pieria_Imathia.shp
+
+  Default paths already set:
+
+  - Orthos: /mnt/d/Work/KH9_BaseMaps_GR/Orthos
+  - D1 output: /mnt/d/Work/KH9_BaseMaps_GR/Orthos/_validation
+  - LSO scheme: data/aux_files/LSO_Tile_Scheme/LSO_EGSA.shp
+  - D2 output: /mnt/d/Work/KH9_BaseMaps_GR/Deliverable_Tiles_LSO_Scheme
+  - Target CRS: EPSG:2100

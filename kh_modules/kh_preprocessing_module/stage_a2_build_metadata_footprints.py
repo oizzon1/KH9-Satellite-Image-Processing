@@ -17,7 +17,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from osgeo import ogr, osr
 
@@ -32,6 +32,22 @@ REQUIRED_KEYS = {
     "se corner long dec": "se_lon",
     "sw corner lat dec": "sw_lat",
     "sw corner long dec": "sw_lon",
+}
+
+# Optional metadata keys to include as shapefile attributes.
+OPTIONAL_ATTR_KEYS = {
+    "acquisition date": "acq_date",
+    "mission": "mission",
+    "frame number": "frame_num",
+    "image type": "img_type",
+    "camera": "camera",
+    "camera resolution": "cam_res",
+    "film type": "film_type",
+    "generation": "generation",
+    "polarity": "polarity",
+    "operations number": "ops_number",
+    "center latitude dec": "center_lat",
+    "center longitude dec": "center_lon",
 }
 
 
@@ -73,7 +89,12 @@ def to_float(value: str, key: str, src: Path) -> float:
         raise ValueError(f"{src.name}: invalid float for {key}: {value!r}") from exc
 
 
-def write_shapefile(out_path: Path, image_id: str, corners: List[Tuple[float, float]]) -> None:
+def write_shapefile(
+    out_path: Path,
+    image_id: str,
+    corners: List[Tuple[float, float]],
+    attrs: Optional[Dict[str, str]] = None,
+) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     drv = ogr.GetDriverByName("ESRI Shapefile")
     if out_path.exists():
@@ -88,6 +109,16 @@ def write_shapefile(out_path: Path, image_id: str, corners: List[Tuple[float, fl
     layer = ds.CreateLayer("raw_image_footprint", srs, ogr.wkbPolygon)
     layer.CreateField(ogr.FieldDefn("image_id", ogr.OFTString))
 
+    # Add optional attribute fields.
+    attr_field_names: List[str] = []
+    if attrs:
+        for field_name in attrs:
+            # Shapefile field names limited to 10 chars — OGR truncates silently.
+            fld = ogr.FieldDefn(field_name, ogr.OFTString)
+            fld.SetWidth(80)
+            layer.CreateField(fld)
+            attr_field_names.append(field_name)
+
     ring = ogr.Geometry(ogr.wkbLinearRing)
     for lon, lat in corners:
         ring.AddPoint(lon, lat)
@@ -98,6 +129,8 @@ def write_shapefile(out_path: Path, image_id: str, corners: List[Tuple[float, fl
 
     feat = ogr.Feature(layer.GetLayerDefn())
     feat.SetField("image_id", image_id)
+    for field_name in attr_field_names:
+        feat.SetField(field_name, attrs[field_name])
     feat.SetGeometry(poly)
     layer.CreateFeature(feat)
 
@@ -156,8 +189,14 @@ def main(argv: list[str]) -> int:
                 (to_float(req["se_lon"], "se_lon", txt), to_float(req["se_lat"], "se_lat", txt)),
                 (to_float(req["sw_lon"], "sw_lon", txt), to_float(req["sw_lat"], "sw_lat", txt)),
             ]
+            # Collect optional metadata attributes.
+            opt_attrs: Dict[str, str] = {}
+            for in_key, out_key in OPTIONAL_ATTR_KEYS.items():
+                val = parsed.get(in_key)
+                if val is not None:
+                    opt_attrs[out_key] = val
             shp_path = out_dir / f"{image_id}.shp"
-            write_shapefile(shp_path, image_id, corners)
+            write_shapefile(shp_path, image_id, corners, attrs=opt_attrs)
             print(f"OK: {txt.name} -> {shp_path}")
             created += 1
             matched.add(image_id)

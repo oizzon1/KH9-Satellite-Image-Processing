@@ -41,7 +41,7 @@ from osgeo import gdal
 
 gdal.UseExceptions()
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MOSAICS_ROOT = REPO_ROOT / "data" / "images" / "mosaics"
 
 # ---------------------------------------------------------------------------
@@ -235,6 +235,18 @@ def write_refined_nitf(
     with _tf.TemporaryDirectory() as tmpd2:
         src_vrt = Path(tmpd2) / "source_with_rpc.vrt"
         gdal.Translate(str(src_vrt), str(src_ntf), format="VRT")
+
+        # Strip GCPList inherited from NITF IGEOLO — these 4 corner GCPs
+        # define an affine georeference that conflicts with the RPC model.
+        # Without removal, gdal_translate produces rotated/warped output.
+        import xml.etree.ElementTree as ET
+        tree = ET.parse(str(src_vrt))
+        root = tree.getroot()
+        for tag in ("GCPList", "SRS", "GeoTransform"):
+            for elem in root.findall(tag):
+                root.remove(elem)
+        tree.write(str(src_vrt), xml_declaration=True, encoding="UTF-8")
+
         vrt_ds = gdal.Open(str(src_vrt), gdal.GA_Update)
         vrt_ds.SetMetadata(rpc.to_dict(), "RPC")
         vrt_ds.FlushCache()
