@@ -24,7 +24,7 @@ Placeholder mode:
 Notes:
   - This orchestrator intentionally runs camera refinement only (no stereo/DEM final).
   - Auto pairing rejects same frame number pairs (e.g. A048-F048).
-  - Auto pairing is one-to-one: each image is used at most once, selecting the highest-overlap pairs first.
+  - All valid pairs are kept, sorted by overlap score.
   - For clean runs (default), outputs go directly in pair-name dirs.
     Use --testing for versioned runs (v1, v2, ...).
 
@@ -56,11 +56,18 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Set, TextIO, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, TextIO, Tuple
 
 import numpy as np
 import yaml
 from osgeo import gdal, ogr, osr
+
+try:
+    from shapely.geometry import Polygon as _ShapelyPolygon
+    from shapely import wkt as _shapely_wkt
+    _HAS_SHAPELY = True
+except ImportError:
+    _HAS_SHAPELY = False
 
 try:
     from tqdm import tqdm
@@ -81,6 +88,9 @@ CLR_CYAN = "\033[1;36m"
 CLR_GREEN = "\033[1;32m"
 CLR_YELLOW = "\033[1;33m"
 CLR_RED = "\033[1;31m"
+
+SIGNATURE_AUTHOR = "Panagiotis Fragkos, PhDc"
+SIGNATURE_LAB = "NTUA/SRSE-GE/Photogrammetry Lab, 2026"
 
 _ACTIVE_STAGE_LOG_PATH: Optional[Path] = None
 _ACTIVE_STAGE_LOG_FH: Optional[TextIO] = None
@@ -340,6 +350,8 @@ CAM_FRAME_RE = re.compile(r"([FA])(\d{3})$", re.IGNORECASE)
 # RPC00B encoding can fail when offsets become too large.
 RPC00B_MAX_OFF_DEFAULT = 99999.0
 FORCED_TILE_OVERLAP = 0.05
+MAX_NITF_LENGTH_M = 55_000.0
+DEFAULT_RPC_OVEREXTEND_M = 7_000.0
 
 
 # -----------------------------------------------------------------------------
@@ -374,6 +386,8 @@ class PairRunPaths:
     val1_dir: Path
     ba2_dir: Path
     val2_dir: Path
+    val_pt_dir: Path
+    val3_dir: Path
     report_dir: Path
     rpc_mosaic_dir: Path
     rpc_tiles_byimage_dir: Path
@@ -406,6 +420,30 @@ class RunContext:
 
 def ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
+
+
+def embed_signature_sidecar(raster_path: Path) -> None:
+    ds = gdal.Open(str(raster_path), gdal.GA_Update)
+    if ds is None:
+        _warn(f"Could not open raster for signature metadata: {raster_path}")
+        return
+    ds.SetMetadataItem("KH_SIGNATURE_AUTHOR", SIGNATURE_AUTHOR)
+    ds.SetMetadataItem("KH_SIGNATURE_LAB", SIGNATURE_LAB)
+    ds.FlushCache()
+    ds = None
+
+
+def remove_dir_if_empty(path: Path) -> None:
+    if not path.is_dir():
+        return
+    try:
+        next(path.iterdir())
+    except StopIteration:
+        try:
+            path.rmdir()
+            _ok(f"Removed unused directory: {path}")
+        except OSError as e:
+            _warn(f"Could not remove empty directory {path}: {e}")
 
 
 def is_valid_raster(path: Path) -> bool:
@@ -730,7 +768,7 @@ def compute_auto_pairs(mosaics_root: Path) -> List[PairCandidate]:
     for image_id in iterable:
         geoms[image_id] = open_footprint_geom(mosaics_root, image_id)
 
-    candidates: List[PairCandidate] = []
+    pairs: List[PairCandidate] = []
     combos: List[Tuple[str, str]] = [(f, a) for f in f_ids for a in a_ids]
     iterable_combos = tqdm(combos, desc="Compute overlap", unit="pair") if tqdm else combos
     for f_id, a_id in iterable_combos:
@@ -752,7 +790,7 @@ def compute_auto_pairs(mosaics_root: Path) -> List[PairCandidate]:
         iou = inter_area / union if union > 0 else 0.0
         r1 = inter_area / a1 if a1 > 0 else 0.0
         r2 = inter_area / a2 if a2 > 0 else 0.0
-        candidates.append(
+        pairs.append(
             PairCandidate(
                 img1=f_id,
                 img2=a_id,
@@ -763,32 +801,9 @@ def compute_auto_pairs(mosaics_root: Path) -> List[PairCandidate]:
             )
         )
 
-    candidates.sort(key=lambda p: (p.overlap_iou, p.overlap_area), reverse=True)
-
-    selected: List[PairCandidate] = []
-    used_f: Set[str] = set()
-    used_a: Set[str] = set()
-    for p in candidates:
-        if p.img1 in used_f or p.img2 in used_a:
-            continue
-        selected.append(p)
-        used_f.add(p.img1)
-        used_a.add(p.img2)
-        if len(used_f) == len(f_ids) or len(used_a) == len(a_ids):
-            break
-
-    unpaired_f = [iid for iid in sorted(f_ids) if iid not in used_f]
-    unpaired_a = [iid for iid in sorted(a_ids) if iid not in used_a]
-    if unpaired_f:
-        _warn(f"Unpaired F images ({len(unpaired_f)}): {', '.join(unpaired_f)}")
-    if unpaired_a:
-        _warn(f"Unpaired A images ({len(unpaired_a)}): {', '.join(unpaired_a)}")
-
-    _ok(
-        f"Auto-pairing selected {len(selected)} one-to-one pair(s) "
-        f"from {len(candidates)} valid candidate(s)."
-    )
-    return selected
+    pairs.sort(key=lambda p: (p.overlap_iou, p.overlap_area), reverse=True)
+    _ok(f"Auto-pairing produced {len(pairs)} valid pair(s).")
+    return pairs
 
 
 def write_pair_config(path: Path, pairs: List[PairCandidate]) -> None:
@@ -799,7 +814,6 @@ def write_pair_config(path: Path, pairs: List[PairCandidate]) -> None:
         "rules": {
             "reject_same_frame_number": True,
             "camera_combo": "F-A only",
-            "selection": "one_to_one_greedy",
             "sort_order": "overlap_iou desc, overlap_area desc",
         },
         "pairs": [
@@ -1468,7 +1482,7 @@ def run_ba_pass(
             [
                 "--solve-intrinsics",
                 "--intrinsics-to-float",
-                "focal_length optical_center other_intrinsics",
+                "other_intrinsics",
                 "--intrinsics-to-share",
                 "none",
             ]
@@ -2057,6 +2071,13 @@ def build_ntf_rpc(
 
     if not dry_run:
         run_cmd([gdalinfo_bin, "-mdd", "RPC", str(out_ntf)], dry_run=False)
+        embed_signature_sidecar(out_ntf)
+        # Cleanup intermediate cam2rpc raster once NITF is validated.
+        if tmp_tif.exists():
+            try:
+                tmp_tif.unlink()
+            except OSError as e:
+                _warn(f"Could not remove intermediate TIFF {tmp_tif}: {e}")
     return corners
 
 
@@ -2158,6 +2179,323 @@ def gdal_translate_crop(src: Path, dst: Path, xoff: int, yoff: int, xsize: int, 
 
 
 # -----------------------------------------------------------------------------
+# AOI helpers
+# -----------------------------------------------------------------------------
+
+def _set_traditional_axis(srs: Optional[osr.SpatialReference]) -> None:
+    if srs is None:
+        return
+    if hasattr(srs, "SetAxisMappingStrategy"):
+        srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+
+
+def _clone_srs(srs: osr.SpatialReference) -> osr.SpatialReference:
+    out = srs.Clone()
+    _set_traditional_axis(out)
+    return out
+
+
+def _read_union_aoi_geometry(aoi_path: Path, layer_name: Optional[str]) -> Tuple[ogr.Geometry, osr.SpatialReference]:
+    ds = ogr.Open(str(aoi_path))
+    if ds is None:
+        raise RuntimeError(f"Cannot open AOI vector: {aoi_path}")
+    lyr = ds.GetLayerByName(layer_name) if layer_name else ds.GetLayer(0)
+    if lyr is None:
+        raise RuntimeError(f"AOI layer not found in {aoi_path}: {layer_name}")
+    lyr_srs = lyr.GetSpatialRef()
+    if lyr_srs is None:
+        raise RuntimeError(f"AOI layer has no CRS: {aoi_path}")
+    _set_traditional_axis(lyr_srs)
+
+    geom_union: Optional[ogr.Geometry] = None
+    for feat in lyr:
+        g = feat.GetGeometryRef()
+        if g is None:
+            continue
+        g2 = g.Clone()
+        if geom_union is None:
+            geom_union = g2
+        else:
+            geom_union = geom_union.Union(g2)
+    ds = None
+
+    if geom_union is None or geom_union.IsEmpty():
+        raise RuntimeError(f"AOI has no valid geometry features: {aoi_path}")
+    if not geom_union.IsValid():
+        geom_union = geom_union.Buffer(0)
+    if geom_union is None or geom_union.IsEmpty():
+        raise RuntimeError(f"AOI union is empty after geometry fix: {aoi_path}")
+    return geom_union, _clone_srs(lyr_srs)
+
+
+def _raster_spatial_info(raster_path: Path) -> Tuple[int, int, Tuple[float, float, float, float, float, float], osr.SpatialReference]:
+    ds = gdal.Open(str(raster_path), gdal.GA_ReadOnly)
+    if ds is None:
+        raise RuntimeError(f"Cannot open raster: {raster_path}")
+    width = int(ds.RasterXSize)
+    height = int(ds.RasterYSize)
+    gt = ds.GetGeoTransform(can_return_null=True)
+    proj_wkt = ds.GetProjectionRef()
+    ds = None
+    if gt is None:
+        raise RuntimeError(f"Raster has no geotransform: {raster_path}")
+    if not proj_wkt:
+        raise RuntimeError(f"Raster has no projection: {raster_path}")
+    srs = osr.SpatialReference()
+    if srs.ImportFromWkt(proj_wkt) != 0:
+        raise RuntimeError(f"Cannot parse raster projection: {raster_path}")
+    _set_traditional_axis(srs)
+    return width, height, gt, srs
+
+
+def _pixel_to_geo(gt: Tuple[float, float, float, float, float, float], x: float, y: float) -> Tuple[float, float]:
+    gx = gt[0] + x * gt[1] + y * gt[2]
+    gy = gt[3] + x * gt[4] + y * gt[5]
+    return float(gx), float(gy)
+
+
+def _polygon_from_ring(points_xy: List[Tuple[float, float]]) -> ogr.Geometry:
+    ring = ogr.Geometry(ogr.wkbLinearRing)
+    for x, y in points_xy:
+        ring.AddPoint(float(x), float(y))
+    ring.AddPoint(float(points_xy[0][0]), float(points_xy[0][1]))
+    poly = ogr.Geometry(ogr.wkbPolygon)
+    poly.AddGeometry(ring)
+    if not poly.IsValid():
+        poly = poly.Buffer(0)
+    return poly
+
+
+def _transform_geometry(geom: ogr.Geometry, src_srs: osr.SpatialReference, dst_srs: osr.SpatialReference) -> ogr.Geometry:
+    src = _clone_srs(src_srs)
+    dst = _clone_srs(dst_srs)
+    if src.IsSame(dst):
+        return geom.Clone()
+    out = geom.Clone()
+    ct = osr.CoordinateTransformation(src, dst)
+    out.Transform(ct)
+    if not out.IsValid():
+        out = out.Buffer(0)
+    return out
+
+
+def _window_polygon_utm(
+    *,
+    gt: Tuple[float, float, float, float, float, float],
+    image_srs: osr.SpatialReference,
+    utm_srs: osr.SpatialReference,
+    xoff: int,
+    yoff: int,
+    xsize: int,
+    ysize: int,
+) -> ogr.Geometry:
+    p00 = _pixel_to_geo(gt, xoff, yoff)
+    p10 = _pixel_to_geo(gt, xoff + xsize, yoff)
+    p11 = _pixel_to_geo(gt, xoff + xsize, yoff + ysize)
+    p01 = _pixel_to_geo(gt, xoff, yoff + ysize)
+    poly_img = _polygon_from_ring([p00, p10, p11, p01])
+    return _transform_geometry(poly_img, image_srs, utm_srs)
+
+
+def _coverage_ratio(target_geom: ogr.Geometry, cover_polys: List[ogr.Geometry]) -> float:
+    if target_geom is None or target_geom.IsEmpty():
+        return 1.0
+    target_area = float(target_geom.Area())
+    if target_area <= 0.0:
+        return 1.0
+    union_cov: Optional[ogr.Geometry] = None
+    for g in cover_polys:
+        if g is None or g.IsEmpty():
+            continue
+        if union_cov is None:
+            union_cov = g.Clone()
+        else:
+            union_cov = union_cov.Union(g)
+    if union_cov is None or union_cov.IsEmpty():
+        return 0.0
+    inter = union_cov.Intersection(target_geom)
+    if inter is None or inter.IsEmpty():
+        return 0.0
+    inter_area = float(inter.Area())
+    if inter_area <= 0.0:
+        return 0.0
+    return max(0.0, min(1.0, inter_area / target_area))
+
+
+def _raster_bounds_polygon(raster_path: Path) -> Tuple[ogr.Geometry, osr.SpatialReference]:
+    w, h, gt, srs = _raster_spatial_info(raster_path)
+    p00 = _pixel_to_geo(gt, 0, 0)
+    p10 = _pixel_to_geo(gt, w, 0)
+    p11 = _pixel_to_geo(gt, w, h)
+    p01 = _pixel_to_geo(gt, 0, h)
+    return _polygon_from_ring([p00, p10, p11, p01]), srs
+
+
+def _length_m_from_raster_bounds(
+    raster_path: Path, target_metric_srs: osr.SpatialReference
+) -> Optional[float]:
+    try:
+        poly, src_srs = _raster_bounds_polygon(raster_path)
+        poly_m = _transform_geometry(poly, src_srs, target_metric_srs)
+        minx, maxx, _, _ = poly_m.GetEnvelope()
+        length_m = float(maxx - minx)
+        if not math.isfinite(length_m):
+            return None
+        return max(0.0, length_m)
+    except Exception:
+        return None
+
+
+def _compute_scan_direction(
+    fp_geom_utm: ogr.Geometry,
+) -> Tuple[float, float, float]:
+    """Compute scan direction unit vector and scan-axis length from footprint.
+
+    Uses Shapely's minimum_rotated_rectangle to find the long axis of the
+    footprint polygon (= the scan direction for KH-9 panoramic imagery).
+
+    Returns (scan_dx, scan_dy, scan_length_m).
+    Raises RuntimeError if Shapely unavailable or MRR fails.
+    """
+    if not _HAS_SHAPELY:
+        raise RuntimeError("Shapely required for scan-direction tiling but not installed.")
+    shp = _shapely_wkt.loads(fp_geom_utm.ExportToWkt())
+    mrr = shp.minimum_rotated_rectangle
+    coords = list(mrr.exterior.coords)
+    # Two candidate edges
+    e1 = (coords[1][0] - coords[0][0], coords[1][1] - coords[0][1])
+    e2 = (coords[2][0] - coords[1][0], coords[2][1] - coords[1][1])
+    len1 = math.hypot(*e1)
+    len2 = math.hypot(*e2)
+    if len1 >= len2:
+        dx, dy, length = e1[0] / len1, e1[1] / len1, len1
+    else:
+        dx, dy, length = e2[0] / len2, e2[1] / len2, len2
+    # Ensure scan direction points roughly east (positive dx)
+    if dx < 0:
+        dx, dy = -dx, -dy
+    return dx, dy, length
+
+
+def _project_geom_onto_axis(
+    geom_utm: ogr.Geometry, axis_dx: float, axis_dy: float
+) -> Tuple[float, float]:
+    """Project an OGR geometry's vertices onto a direction axis.
+
+    Returns (min_proj, max_proj) — the extent along the axis in metres.
+    """
+    wkt_str = geom_utm.ExportToWkt()
+    if _HAS_SHAPELY:
+        shp = _shapely_wkt.loads(wkt_str)
+        if hasattr(shp, 'exterior'):
+            coords = list(shp.exterior.coords)
+        else:
+            # MultiPolygon or GeometryCollection — union all coords
+            coords = []
+            for g in shp.geoms if hasattr(shp, 'geoms') else [shp]:
+                if hasattr(g, 'exterior'):
+                    coords.extend(g.exterior.coords)
+    else:
+        # Fallback: parse ring from OGR
+        ring = geom_utm.GetGeometryRef(0) if geom_utm.GetGeometryCount() > 0 else geom_utm
+        coords = [ring.GetPoint(i)[:2] for i in range(ring.GetPointCount())]
+    projections = [x * axis_dx + y * axis_dy for x, y in coords]
+    return min(projections), max(projections)
+
+
+def _resolve_image_footprint_shp(image_id: str, mosaics_root: Path, aux_root: Path) -> Path:
+    candidates = [
+        mosaics_root / image_id / "footprint" / f"{image_id}_footprint.shp",
+        mosaics_root / image_id / "footprint" / f"{image_id}.shp",
+        aux_root / DEFAULT_IM_FP_FROM_META_DIRNAME / f"{image_id}.shp",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    tried = "\n  - ".join(str(p) for p in candidates)
+    raise RuntimeError(f"No footprint shapefile found for {image_id}. Tried:\n  - {tried}")
+
+
+def _read_polygon_geom(path: Path) -> Tuple[ogr.Geometry, osr.SpatialReference]:
+    ds = ogr.Open(str(path))
+    if ds is None:
+        raise RuntimeError(f"Cannot open footprint shapefile: {path}")
+    lyr = ds.GetLayer(0)
+    if lyr is None:
+        ds = None
+        raise RuntimeError(f"No layer found in footprint shapefile: {path}")
+    srs = lyr.GetSpatialRef()
+    if srs is None:
+        ds = None
+        raise RuntimeError(f"Footprint shapefile has no CRS: {path}")
+    _set_traditional_axis(srs)
+    geom_union: Optional[ogr.Geometry] = None
+    for feat in lyr:
+        g = feat.GetGeometryRef()
+        if g is None:
+            continue
+        g2 = g.Clone()
+        if geom_union is None:
+            geom_union = g2
+        else:
+            geom_union = geom_union.Union(g2)
+    ds = None
+    if geom_union is None or geom_union.IsEmpty():
+        raise RuntimeError(f"Footprint shapefile has no valid geometry: {path}")
+    if not geom_union.IsValid():
+        geom_union = geom_union.Buffer(0)
+    if geom_union is None or geom_union.IsEmpty():
+        raise RuntimeError(f"Footprint geometry empty after fix: {path}")
+    return geom_union, _clone_srs(srs)
+
+
+def _quad_corners_lonlat_from_footprint(path: Path) -> List[Tuple[float, float]]:
+    geom, srs = _read_polygon_geom(path)
+    ll = osr.SpatialReference()
+    ll.ImportFromEPSG(4326)
+    _set_traditional_axis(ll)
+    geom_ll = _transform_geometry(geom, srs, ll)
+
+    poly = geom_ll
+    if geom_ll.GetGeometryType() in (ogr.wkbMultiPolygon, ogr.wkbMultiPolygon25D):
+        if geom_ll.GetGeometryCount() < 1:
+            raise RuntimeError(f"Empty MultiPolygon footprint: {path}")
+        poly = geom_ll.GetGeometryRef(0).Clone()
+    ring = poly.GetGeometryRef(0)
+    if ring is None:
+        raise RuntimeError(f"Footprint polygon has no exterior ring: {path}")
+
+    pts: List[Tuple[float, float]] = []
+    n = ring.GetPointCount()
+    for i in range(max(0, n - 1)):
+        x, y, _ = ring.GetPoint(i)
+        pts.append((float(x), float(y)))
+    if len(pts) != 4:
+        raise RuntimeError(
+            f"Footprint for {path.name} must have exactly 4 corners, got {len(pts)}. "
+            "Use a 4-corner strip footprint polygon."
+        )
+    return pts
+
+
+def _lerp_xy(a: Tuple[float, float], b: Tuple[float, float], t: float) -> Tuple[float, float]:
+    return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+
+
+def _tile_polygon_from_quad_lonlat(
+    quad_ll: List[Tuple[float, float]],
+    s0: float,
+    s1: float,
+) -> ogr.Geometry:
+    p0, p1, p2, p3 = quad_ll
+    q0 = _lerp_xy(p0, p1, s0)
+    q1 = _lerp_xy(p0, p1, s1)
+    q2 = _lerp_xy(p3, p2, s1)
+    q3 = _lerp_xy(p3, p2, s0)
+    return _polygon_from_ring([q0, q1, q2, q3])
+
+
+# -----------------------------------------------------------------------------
 # Pair run orchestration
 # -----------------------------------------------------------------------------
 
@@ -2200,10 +2538,12 @@ def build_pair_paths(ctx: RunContext, pair_name: str) -> PairRunPaths:
         val1_dir=asp_dir / "val1",
         ba2_dir=asp_dir / "ba_pass2",
         val2_dir=asp_dir / "val2",
+        val_pt_dir=asp_dir / "val_post_translate",
+        val3_dir=asp_dir / "val3",
         report_dir=asp_dir / "reports",
         rpc_mosaic_dir=rpc_dir / "mosaic",
-        rpc_tiles_byimage_dir=rpc_dir / "tiles",
-        rpc_footprints_dir=rpc_dir / "tile_footprints",
+        rpc_tiles_byimage_dir=rpc_dir / "NITF_Images",
+        rpc_footprints_dir=rpc_dir / "NITF_footprints",
         tmp_rpc_dir=rpc_dir / "tmp_rpc",
     )
     for p in [
@@ -2217,7 +2557,6 @@ def build_pair_paths(ctx: RunContext, pair_name: str) -> PairRunPaths:
         paths.ba2_dir,
         paths.val2_dir,
         paths.report_dir,
-        paths.rpc_mosaic_dir,
         paths.rpc_tiles_byimage_dir,
         paths.rpc_footprints_dir,
         paths.tmp_rpc_dir,
@@ -2476,7 +2815,8 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
             tile_stage_opened = True
 
     def _build_mosaic_rpc(image_id: str, full_img: Path, full_cam: Path) -> None:
-        m_ntf = paths.rpc_mosaic_dir / f"{full_img.stem}_rpc00b.ntf"
+        ensure_dir(paths.rpc_tiles_byimage_dir)
+        m_ntf = paths.rpc_tiles_byimage_dir / f"{image_id}_rpc00b.ntf"
         if ctx.args.resume and is_nonempty_file(m_ntf):
             _ok(f"Resume: reuse mosaic RPC NITF {m_ntf.name}")
             corners = corners_from_rpc_raster(gdalinfo_bin, gdaltransform_bin, m_ntf, dry_run=ctx.args.dry_run)
@@ -2501,7 +2841,7 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
 
     def _build_tile_rpc(image_id: str, full_img: Path, full_cam: Path, num_tiles: int) -> None:
         _open_tile_stage_once()
-        by_img = paths.rpc_tiles_byimage_dir / image_id
+        by_img = paths.rpc_tiles_byimage_dir
         ensure_dir(by_img)
         tile_cam_dir = paths.cam_dir / "tiles" / image_id
         ensure_dir(tile_cam_dir)
@@ -2512,13 +2852,18 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
         selected = [(idx, windows[idx - 1]) for idx in keep_indices]
         iterable = tqdm(selected, desc=f"Tile RPC {image_id}", unit="tile") if tqdm else selected
         for idx, (xoff, yoff, xsize, ysize) in iterable:
-            tile_base = f"{full_img.stem}_tile{idx}"
+            tile_base = f"{image_id}_tile{idx}"
             tile_tif = by_img / f"{tile_base}.tif"
             tile_cam = tile_cam_dir / f"{tile_base}.tsai"
             tile_ntf = by_img / f"{tile_base}_rpc00b.ntf"
             shp = paths.rpc_footprints_dir / f"{tile_ntf.stem}.shp"
 
             if ctx.args.resume and is_nonempty_file(tile_ntf) and is_nonempty_file(shp):
+                if not ctx.args.dry_run and tile_tif.exists():
+                    try:
+                        tile_tif.unlink()
+                    except OSError as e:
+                        _warn(f"Could not remove intermediate tile TIFF {tile_tif}: {e}")
                 continue
 
             if not (ctx.args.resume and is_valid_raster(tile_tif)):
@@ -2553,7 +2898,14 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
                 )
             if not ctx.args.dry_run and not (ctx.args.resume and is_nonempty_file(shp)):
                 write_single_footprint_shp(shp, tile_ntf.stem, corners_tile)
+            if not ctx.args.dry_run and tile_tif.exists():
+                try:
+                    tile_tif.unlink()
+                except OSError as e:
+                    _warn(f"Could not remove intermediate tile TIFF {tile_tif}: {e}")
         _ok(f"Tiling complete for {image_id}: {len(selected)} tile(s) processed (of {len(windows)} total)")
+
+    _, _, _, utm_srs = _raster_spatial_info(ref_utm)
 
     for image_id, full_img, full_cam in [
         (img1, full1, full_cam1),
@@ -2561,6 +2913,8 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
     ]:
         w, h = image_dims(full_img)
         dims_ok = rpc00b_dims_supported(w, h, RPC00B_MAX_OFF_DEFAULT)
+        map2_img = paths.val2_dir / f"{image_id}.map_pass2.tif"
+        length_m = _length_m_from_raster_bounds(map2_img, utm_srs) if is_valid_raster(map2_img) else None
 
         # Optional user-forced tiling:
         #   --tile      -> auto tile count
@@ -2587,6 +2941,22 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
             _build_tile_rpc(image_id, full_img, full_cam, ctx.args.tile)
             continue
 
+        if length_m is not None and length_m > MAX_NITF_LENGTH_M:
+            if tile_count_satisfies_rpc00b(w, h, 2, FORCED_TILE_OVERLAP, RPC00B_MAX_OFF_DEFAULT):
+                _warn(
+                    f"Estimated NITF length for {image_id} is {length_m/1000.0:.1f} km (> 55.0 km). "
+                    "Tiling mosaic in 2 tiles and generating NITF RPC for each tile."
+                )
+                _build_tile_rpc(image_id, full_img, full_cam, 2)
+            else:
+                min_tiles = min_tiles_for_rpc00b(w, h, FORCED_TILE_OVERLAP, RPC00B_MAX_OFF_DEFAULT)
+                _warn(
+                    f"Estimated NITF length for {image_id} is {length_m/1000.0:.1f} km (> 55.0 km), "
+                    f"but 2 tiles are not RPC00B-safe. Using {min_tiles} tiles instead."
+                )
+                _build_tile_rpc(image_id, full_img, full_cam, min_tiles)
+            continue
+
         if dims_ok:
             _warn("KH9 Mosaic dims valid for RPC generation. Generating NITF  RPC for whole Mosaic")
             _build_mosaic_rpc(image_id, full_img, full_cam)
@@ -2603,7 +2973,536 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
             f"pair={pair_name}\ncompleted_at={datetime.now().isoformat()}\n",
             encoding="utf-8",
         )
+        remove_dir_if_empty(paths.rpc_mosaic_dir)
     _ok(f"Pair completed: {pair_name}")
+    return True
+
+
+# -----------------------------------------------------------------------------
+# C1-only orchestration
+# -----------------------------------------------------------------------------
+
+def process_pair_rpc_only(ctx: RunContext, pair: PairCandidate) -> bool:
+    """
+    Run only RPC/NITF generation using existing B2 outputs.
+    This intentionally avoids re-running camera refinement.
+    """
+    img1, img2 = normalize_pair(pair.img1, pair.img2)
+    cam1, frame1 = parse_cam_frame(img1)
+    cam2, frame2 = parse_cam_frame(img2)
+    if cam1 == cam2:
+        raise RuntimeError(f"Invalid pair with same camera type: {img1}, {img2}")
+    if frame1 == frame2:
+        raise RuntimeError(f"Invalid same-frame pair rejected: {img1}, {img2}")
+
+    pair_name = f"{img1}_{img2}"
+    _section(f"Pair RPC Pipeline - {pair_name}")
+    paths = build_pair_paths(ctx, pair_name)
+    _ok(f"ASP output dir: {paths.asp_dir}")
+    _ok(f"RPC output dir: {paths.rpc_dir}")
+
+    full1, _ = get_mosaic_paths(img1, ctx.mosaics_root)
+    full2, _ = get_mosaic_paths(img2, ctx.mosaics_root)
+    ref_utm = paths.dem_dir / "ref_utm.tif"
+    if not is_valid_raster(ref_utm):
+        raise RuntimeError(
+            f"Missing DEM prep raster for {pair_name}: {ref_utm}. "
+            "Run Stage B2 first."
+        )
+
+    full_cam1 = paths.cam_dir / f"{img1}_fullres_refined.tsai"
+    full_cam2 = paths.cam_dir / f"{img2}_fullres_refined.tsai"
+    missing_cams = [p for p in [full_cam1, full_cam2] if not is_nonempty_file(p)]
+    if missing_cams:
+        missing_txt = ", ".join(str(p) for p in missing_cams)
+        raise RuntimeError(
+            f"Missing full-resolution refined camera(s) for {pair_name}: {missing_txt}. "
+            "Run Stage B2 first."
+        )
+
+    _section("Stage C1 - NITF RPC Generation")
+    cam2rpc_bin = find_cam2rpc(ctx.args.cam2rpc_bin)
+    gdalinfo_bin = check_exe(ctx.args.gdalinfo_bin)
+    gdaltransform_bin = check_exe(ctx.args.gdaltransform_bin)
+    gdal_translate_bin = check_exe(ctx.args.gdal_translate_bin)
+
+    tile_stage_opened = False
+
+    def _open_tile_stage_once() -> None:
+        nonlocal tile_stage_opened
+        if not tile_stage_opened:
+            _section("Stage C2 - Mosaic Tiling + Tile RPC")
+            tile_stage_opened = True
+
+    def _build_mosaic_rpc(image_id: str, full_img: Path, full_cam: Path) -> None:
+        ensure_dir(paths.rpc_tiles_byimage_dir)
+        m_ntf = paths.rpc_tiles_byimage_dir / f"{image_id}_rpc00b.ntf"
+        if ctx.args.resume and is_nonempty_file(m_ntf):
+            _ok(f"Resume: reuse mosaic RPC NITF {m_ntf.name}")
+            corners = corners_from_rpc_raster(gdalinfo_bin, gdaltransform_bin, m_ntf, dry_run=ctx.args.dry_run)
+        else:
+            corners = build_ntf_rpc(
+                cam2rpc_bin=cam2rpc_bin,
+                gdalinfo_bin=gdalinfo_bin,
+                gdaltransform_bin=gdaltransform_bin,
+                gdal_translate_bin=gdal_translate_bin,
+                image_path=full_img,
+                camera_path=full_cam,
+                dem_path=ref_utm,
+                out_ntf=m_ntf,
+                tmp_dir=paths.tmp_rpc_dir,
+                dry_run=ctx.args.dry_run,
+            )
+        if not ctx.args.dry_run:
+            shp = paths.rpc_footprints_dir / f"{m_ntf.stem}.shp"
+            if not (ctx.args.resume and is_nonempty_file(shp)):
+                write_single_footprint_shp(shp, m_ntf.stem, corners)
+        _ok(f"Mosaic RPC output: {m_ntf.name}")
+
+    def _build_tile_rpc(
+        image_id: str,
+        full_img: Path,
+        full_cam: Path,
+        num_tiles: int,
+        *,
+        keep_indices: Optional[List[int]] = None,
+        use_middle_only: bool = True,
+        resume_mode: Optional[bool] = None,
+    ) -> None:
+        _open_tile_stage_once()
+        by_img = paths.rpc_tiles_byimage_dir
+        ensure_dir(by_img)
+        tile_cam_dir = paths.cam_dir / "tiles" / image_id
+        ensure_dir(tile_cam_dir)
+        w, h = image_dims(full_img)
+        windows = compute_x_tiles(w, h, num_tiles, FORCED_TILE_OVERLAP)
+
+        if keep_indices is None:
+            keep_indices = middle_only_tile_indices(num_tiles) if use_middle_only else list(range(1, len(windows) + 1))
+        keep_indices = sorted({i for i in keep_indices if 1 <= i <= len(windows)})
+        if not keep_indices:
+            raise RuntimeError(f"No tile indices selected for {image_id} (num_tiles={num_tiles}).")
+
+        if use_middle_only:
+            _warn("Computing RPC for middle tiles only, due to cam2rpc limitations for KH9 imagery")
+
+        selected = [(idx, windows[idx - 1]) for idx in keep_indices]
+        iterable = tqdm(selected, desc=f"Tile RPC {image_id}", unit="tile") if tqdm else selected
+        resume_on = ctx.args.resume if resume_mode is None else bool(resume_mode)
+
+        for idx, (xoff, yoff, xsize, ysize) in iterable:
+            tile_base = f"{image_id}_tile{idx}"
+            tile_tif = by_img / f"{tile_base}.tif"
+            tile_cam = tile_cam_dir / f"{tile_base}.tsai"
+            tile_ntf = by_img / f"{tile_base}_rpc00b.ntf"
+            shp = paths.rpc_footprints_dir / f"{tile_ntf.stem}.shp"
+
+            if resume_on and is_nonempty_file(tile_ntf) and is_nonempty_file(shp):
+                continue
+
+            if not (resume_on and is_valid_raster(tile_tif)):
+                gdal_translate_crop(full_img, tile_tif, xoff, yoff, xsize, ysize, ctx.args.dry_run)
+            if not ctx.args.dry_run and not (resume_on and is_nonempty_file(tile_cam)):
+                infer_tile_camera_from_mosaic_camera(
+                    full_cam,
+                    full_width=w,
+                    full_height=h,
+                    xoff=xoff,
+                    yoff=yoff,
+                    tile_w=xsize,
+                    tile_h=ysize,
+                    out_cam=tile_cam,
+                )
+            if resume_on and is_nonempty_file(tile_ntf):
+                corners_tile = corners_from_rpc_raster(
+                    gdalinfo_bin, gdaltransform_bin, tile_ntf, dry_run=ctx.args.dry_run
+                )
+            else:
+                corners_tile = build_ntf_rpc(
+                    cam2rpc_bin=cam2rpc_bin,
+                    gdalinfo_bin=gdalinfo_bin,
+                    gdaltransform_bin=gdaltransform_bin,
+                    gdal_translate_bin=gdal_translate_bin,
+                    image_path=tile_tif,
+                    camera_path=tile_cam,
+                    dem_path=ref_utm,
+                    out_ntf=tile_ntf,
+                    tmp_dir=paths.tmp_rpc_dir,
+                    dry_run=ctx.args.dry_run,
+                )
+            if not ctx.args.dry_run and not (resume_on and is_nonempty_file(shp)):
+                write_single_footprint_shp(shp, tile_ntf.stem, corners_tile)
+        _ok(f"Tiling complete for {image_id}: {len(selected)} tile(s) processed (of {len(windows)} total)")
+
+    def _cleanup_tile_attempt_outputs(image_id: str, mosaic_stem: str, tile_indices: List[int]) -> None:
+        by_img = paths.rpc_tiles_byimage_dir
+        tile_cam_dir = paths.cam_dir / "tiles" / image_id
+        exts = [".shp", ".shx", ".dbf", ".prj", ".cpg", ".qix", ".fix"]
+        for idx in sorted(set(tile_indices)):
+            base = f"{mosaic_stem}_tile{idx}"
+            for p in [
+                by_img / f"{base}.tif",
+                by_img / f"{base}_rpc00b.ntf",
+                tile_cam_dir / f"{base}.tsai",
+            ]:
+                if p.exists():
+                    p.unlink()
+            shp_stem = paths.rpc_footprints_dir / f"{base}_rpc00b"
+            for ext in exts:
+                p = Path(f"{shp_stem}{ext}")
+                if p.exists():
+                    p.unlink()
+
+    _, _, _, utm_srs = _raster_spatial_info(ref_utm)
+
+    aoi_geom_utm: Optional[ogr.Geometry] = None
+    aoi_geom_utm_unbuffered: Optional[ogr.Geometry] = None  # for tiling easting range
+    aoi_utm_srs: Optional[osr.SpatialReference] = None
+    if ctx.args.aoi_path:
+        aoi_path = Path(ctx.args.aoi_path)
+        if not aoi_path.is_file():
+            raise RuntimeError(f"AOI vector does not exist: {aoi_path}")
+        aoi_name = aoi_path.stem
+        aoi_union, aoi_srs = _read_union_aoi_geometry(aoi_path, ctx.args.aoi_layer)
+        aoi_geom_utm_unbuffered = _transform_geometry(aoi_union, aoi_srs, utm_srs)
+        if aoi_geom_utm_unbuffered is None or aoi_geom_utm_unbuffered.IsEmpty():
+            raise RuntimeError("AOI geometry is empty after reprojection.")
+        if not aoi_geom_utm_unbuffered.IsValid():
+            aoi_geom_utm_unbuffered = aoi_geom_utm_unbuffered.Buffer(0)
+        # Buffered version for intersection/coverage checks
+        if ctx.args.aoi_buffer_m > 0:
+            aoi_geom_utm = aoi_geom_utm_unbuffered.Buffer(float(ctx.args.aoi_buffer_m))
+        else:
+            aoi_geom_utm = aoi_geom_utm_unbuffered.Clone()
+        if aoi_geom_utm is None or aoi_geom_utm.IsEmpty():
+            raise RuntimeError("AOI geometry is empty after buffer.")
+        if not aoi_geom_utm.IsValid():
+            aoi_geom_utm = aoi_geom_utm.Buffer(0)
+        if aoi_geom_utm is None or aoi_geom_utm.IsEmpty():
+            raise RuntimeError("AOI geometry became empty after validity fix.")
+        aoi_utm_srs = utm_srs
+        _warn(
+            f"AOI mode enabled: {aoi_path.name}, buffer={ctx.args.aoi_buffer_m:.1f} m, "
+            f"rpc_overextend={ctx.args.rpc_overextend_m:.0f} m/side, "
+            f"coverage>={ctx.args.aoi_coverage_threshold:.3f}"
+        )
+
+    ll_srs = osr.SpatialReference()
+    ll_srs.ImportFromEPSG(4326)
+    _set_traditional_axis(ll_srs)
+
+    for image_id, full_img, full_cam in [
+        (img1, full1, full_cam1),
+        (img2, full2, full_cam2),
+    ]:
+        w, h = image_dims(full_img)
+        dims_ok = rpc00b_dims_supported(w, h, RPC00B_MAX_OFF_DEFAULT)
+        map2_img = paths.val2_dir / f"{image_id}.map_pass2.tif"
+        length_m = _length_m_from_raster_bounds(map2_img, utm_srs) if is_valid_raster(map2_img) else None
+
+        if aoi_geom_utm is not None and aoi_utm_srs is not None:
+            # ── Select best available mapproject output (val3 > val_pt > val2) ──
+            # Used for: (a) AOI intersection check, (b) UTM↔pixel mapping.
+            _val_candidates = [
+                (paths.val3_dir / f"{image_id}.map_pass3.tif", "val3"),
+                (paths.val_pt_dir / f"{image_id}.map_translated.tif", "val_pt"),
+                (paths.val2_dir / f"{image_id}.map_pass2.tif", "val2"),
+            ]
+            best_val_img = None
+            best_val_label = None
+            for _vc, _vl in _val_candidates:
+                if is_valid_raster(_vc):
+                    best_val_img = _vc
+                    best_val_label = _vl
+                    break
+            if best_val_img is None:
+                raise RuntimeError(
+                    f"No validation mapproject found for {image_id} "
+                    "(checked val3, val_post_translate, val2). Run Stage B2 first."
+                )
+            _ok(f"Using {best_val_label} for AOI tiling: {best_val_img.name}")
+
+            # ── Sanity check: does the image intersect the AOI? ──────
+            map_poly_v, map_srs_v = _raster_bounds_polygon(best_val_img)
+            map_poly_v_utm = _transform_geometry(map_poly_v, map_srs_v, aoi_utm_srs)
+            check_geom = map_poly_v_utm.Intersection(aoi_geom_utm)
+            if check_geom is None or check_geom.IsEmpty() or float(check_geom.Area()) <= 0.0:
+                _warn(f"AOI does not intersect {image_id} {best_val_label} footprint. Skipping RPC export.")
+                continue
+
+            # ── Scan-direction tiling ─────────────────────────────────
+            # Tiles are cut by raw pixel columns, which correspond to the
+            # SCAN direction (not easting).  All tiling math is done in the
+            # scan direction so that buffers extend diagonally and corners
+            # of the AOI are properly covered.
+            #
+            # Steps:
+            #   1) Get swath angle from image footprint (MRR long axis)
+            #   2) Project AOI onto scan direction → scan extent
+            #   3) Add buffer in scan direction (compensates for non-linear
+            #      mapping + ensures AOI edge coverage)
+            #   4) Split into tiles ≤ 55 km scan-direction, zero scan overlap
+            #      (the swath tilt already provides ~14 km easting overlap)
+            #   5) Convert scan positions → raw pixel columns
+            #   6) Clamp to [0, raw_width], enforce RPC00B
+
+            SCAN_BUFFER_FRAC  = 0.10          # 10% per side
+            SCAN_BUFFER_MIN_M = 2000.0        # min 2 km
+            SCAN_BUFFER_MAX_M = 5000.0        # max 5 km
+
+            map2_img = best_val_img
+            if not is_valid_raster(map2_img):
+                raise RuntimeError(
+                    f"Missing validation mapproject for AOI tiling: {map2_img}. "
+                    "Run Stage B2 first for this pair."
+                )
+
+            # ── Compute scan direction from image footprint ──────────
+            try:
+                fp_path = _resolve_image_footprint_shp(
+                    image_id,
+                    Path(ctx.args.mosaics_dir),
+                    Path(ctx.args.aux_root),
+                )
+                fp_geom, fp_srs = _read_polygon_geom(fp_path)
+                fp_utm = _transform_geometry(fp_geom, fp_srs, aoi_utm_srs)
+                scan_dx, scan_dy, scan_length = _compute_scan_direction(fp_utm)
+            except Exception as e:
+                raise RuntimeError(
+                    f"Cannot determine scan direction for {image_id}: {e}"
+                )
+
+            scan_gsd = scan_length / float(w)     # metres per raw pixel in scan dir
+            scan_angle_deg = math.degrees(math.atan2(scan_dy, scan_dx))
+
+            # Hard pixel limit from 55 km scan-direction length
+            max_tile_px = int(math.floor(MAX_NITF_LENGTH_M / scan_gsd))
+
+            _warn(
+                f"AOI planning for {image_id}: scan angle={scan_angle_deg:.1f}°, "
+                f"scan_length={scan_length/1000:.1f} km, "
+                f"scan_GSD={scan_gsd:.3f} m/px, raw_W={w}"
+            )
+
+            # ── Intersection check (buffered AOI) ────────────────────
+            map_poly, map_srs = _raster_bounds_polygon(map2_img)
+            map_poly_utm = _transform_geometry(map_poly, map_srs, aoi_utm_srs)
+            target_geom = map_poly_utm.Intersection(aoi_geom_utm)
+            if target_geom is None or target_geom.IsEmpty() or float(target_geom.Area()) <= 0.0:
+                _warn(f"AOI does not intersect {image_id}. Skipping RPC export for this image.")
+                continue
+
+            # ── Project AOI onto scan direction ───────────────────────
+            # Use unbuffered AOI so the tiling margin is explicit
+            aoi_scan_min, aoi_scan_max = _project_geom_onto_axis(
+                aoi_geom_utm_unbuffered, scan_dx, scan_dy
+            )
+            aoi_scan_extent = aoi_scan_max - aoi_scan_min
+
+            # Image footprint scan range (pixel 0 → pixel W)
+            fp_scan_min, fp_scan_max = _project_geom_onto_axis(
+                fp_utm, scan_dx, scan_dy
+            )
+
+            # Buffer in scan direction
+            buf_m = min(SCAN_BUFFER_MAX_M,
+                        max(SCAN_BUFFER_MIN_M, aoi_scan_extent * SCAN_BUFFER_FRAC))
+            tiling_scan_min = aoi_scan_min - buf_m
+            tiling_scan_max = aoi_scan_max + buf_m
+            tiling_scan_extent = tiling_scan_max - tiling_scan_min
+
+            # Convert scan positions → raw pixel columns
+            # fp_scan_min ↔ pixel 0, fp_scan_max ↔ pixel W
+            def _scan_to_px(scan_m: float) -> float:
+                return (scan_m - fp_scan_min) / scan_gsd
+
+            aoi_px_start = int(math.floor(_scan_to_px(tiling_scan_min)))
+            aoi_px_end   = int(math.ceil(_scan_to_px(tiling_scan_max)))
+            # Clamp to raw image bounds
+            aoi_px_start = max(0, aoi_px_start)
+            aoi_px_end   = min(w, aoi_px_end)
+            total_px_w   = max(1, aoi_px_end - aoi_px_start)
+
+            # ── Tile count (zero scan-direction overlap) ──────────────
+            # Swath tilt provides ~H×sin(θ) easting overlap automatically.
+            if total_px_w <= max_tile_px:
+                n_sub = 1
+            else:
+                n_sub = math.ceil(total_px_w / max_tile_px)
+
+            # Compute tile width and stride
+            if n_sub == 1:
+                tile_px_w = total_px_w
+                stride_px = total_px_w
+            else:
+                # Equal-sized tiles covering total range, no scan overlap
+                tile_px_w = int(math.ceil(total_px_w / n_sub))
+                tile_px_w = min(tile_px_w, max_tile_px)
+                stride_px = tile_px_w   # zero overlap
+
+            # Display-only easting GSD for km estimates in log
+            gsd_approx = scan_gsd  # scan_gsd ≈ easting GSD (close enough for display)
+
+            _warn(
+                f"AOI tiling for {image_id}: AOI_scan={aoi_scan_extent/1000:.1f} km, "
+                f"scan_GSD={scan_gsd:.3f} m/px, max_tile={max_tile_px}px "
+                f"({MAX_NITF_LENGTH_M/1000:.0f} km)"
+            )
+            _warn(
+                f"  total pixel range: {total_px_w}px "
+                f"(AOI_scan={int(aoi_scan_extent/scan_gsd)}px + buf={int(buf_m/scan_gsd)}px/side), "
+                f"tiles={n_sub}, tile_w={tile_px_w}px ≈{tile_px_w * scan_gsd / 1000:.1f} km, "
+                f"stride={stride_px}px (zero scan overlap)"
+            )
+
+            by_img = paths.rpc_tiles_byimage_dir
+            ensure_dir(by_img)
+            tile_cam_dir = paths.cam_dir / "tiles" / image_id
+            ensure_dir(tile_cam_dir)
+
+            windows_to_build: List[Tuple[int, int, int, int]] = []
+            for ti in range(n_sub):
+                txoff = aoi_px_start + ti * stride_px
+                txend = min(txoff + tile_px_w, w)
+                # Last tile: extend to cover any rounding remainder
+                if ti == n_sub - 1:
+                    txend = aoi_px_end
+                txoff = max(0, min(w - 1, txoff))
+                txend = max(txoff + 1, min(w, txend))
+                txsize = txend - txoff
+                # Final RPC00B safety check
+                if not rpc00b_dims_supported(txsize, h, RPC00B_MAX_OFF_DEFAULT):
+                    raise RuntimeError(
+                        f"AOI tile {ti+1} for {image_id} is {txsize}px wide, "
+                        f"exceeding RPC00B limit."
+                    )
+                windows_to_build.append((txoff, 0, txsize, h))
+                _warn(
+                    f"  tile {ti+1}/{n_sub}: px x={txoff}:{txend} "
+                    f"({txsize}px ≈{txsize * scan_gsd / 1000:.1f} km)"
+                )
+
+            iterable_windows = (
+                tqdm(list(enumerate(windows_to_build, start=1)), desc=f"AOI RPC {image_id}", unit="tile")
+                if tqdm
+                else list(enumerate(windows_to_build, start=1))
+            )
+            for idx, (gxoff, gyoff, gxsize, gysize) in iterable_windows:
+                if len(windows_to_build) == 1:
+                    tile_base = f"{image_id}__{aoi_name}"
+                else:
+                    tile_base = f"{image_id}__{aoi_name}_tile{idx}"
+                tile_tif = by_img / f"{tile_base}.tif"
+                tile_cam = tile_cam_dir / f"{tile_base}.tsai"
+                tile_ntf = by_img / f"{tile_base}_rpc00b.ntf"
+                shp = paths.rpc_footprints_dir / f"{tile_ntf.stem}.shp"
+
+                if ctx.args.resume and is_nonempty_file(tile_ntf) and is_nonempty_file(shp):
+                    if not ctx.args.dry_run and tile_tif.exists():
+                        try:
+                            tile_tif.unlink()
+                        except OSError as e:
+                            _warn(f"Could not remove intermediate tile TIFF {tile_tif}: {e}")
+                    continue
+
+                if not (ctx.args.resume and is_valid_raster(tile_tif)):
+                    gdal_translate_crop(full_img, tile_tif, gxoff, gyoff, gxsize, gysize, ctx.args.dry_run)
+                if not ctx.args.dry_run and not (ctx.args.resume and is_nonempty_file(tile_cam)):
+                    infer_tile_camera_from_mosaic_camera(
+                        full_cam,
+                        full_width=w,
+                        full_height=h,
+                        xoff=gxoff,
+                        yoff=gyoff,
+                        tile_w=gxsize,
+                        tile_h=gysize,
+                        out_cam=tile_cam,
+                    )
+                if ctx.args.resume and is_nonempty_file(tile_ntf):
+                    corners_tile = corners_from_rpc_raster(
+                        gdalinfo_bin, gdaltransform_bin, tile_ntf, dry_run=ctx.args.dry_run
+                    )
+                else:
+                    corners_tile = build_ntf_rpc(
+                        cam2rpc_bin=cam2rpc_bin,
+                        gdalinfo_bin=gdalinfo_bin,
+                        gdaltransform_bin=gdaltransform_bin,
+                        gdal_translate_bin=gdal_translate_bin,
+                        image_path=tile_tif,
+                        camera_path=tile_cam,
+                        dem_path=ref_utm,
+                        out_ntf=tile_ntf,
+                        tmp_dir=paths.tmp_rpc_dir,
+                        dry_run=ctx.args.dry_run,
+                    )
+                if not ctx.args.dry_run and not (ctx.args.resume and is_nonempty_file(shp)):
+                    write_single_footprint_shp(shp, tile_ntf.stem, corners_tile)
+                if not ctx.args.dry_run and tile_tif.exists():
+                    try:
+                        tile_tif.unlink()
+                    except OSError as e:
+                        _warn(f"Could not remove intermediate tile TIFF {tile_tif}: {e}")
+
+            _ok(f"AOI RPC complete for {image_id}: {len(windows_to_build)} output image(s).")
+            continue
+
+        if ctx.args.tile == "auto":
+            auto_tiles = max(4, min_tiles_for_rpc00b(w, h, FORCED_TILE_OVERLAP, RPC00B_MAX_OFF_DEFAULT))
+            _warn(
+                f"User requested tiling (--tile). Tiling mosaic in {auto_tiles} tiles. "
+                "Generating NITF RPC for each tile."
+            )
+            _build_tile_rpc(image_id, full_img, full_cam, auto_tiles)
+            continue
+        if isinstance(ctx.args.tile, int):
+            if not tile_count_satisfies_rpc00b(w, h, ctx.args.tile, FORCED_TILE_OVERLAP, RPC00B_MAX_OFF_DEFAULT):
+                min_tiles = min_tiles_for_rpc00b(w, h, FORCED_TILE_OVERLAP, RPC00B_MAX_OFF_DEFAULT)
+                raise RuntimeError(
+                    f"--tile {ctx.args.tile} does not satisfy RPC00B limits for {image_id}. "
+                    f"Minimum valid tiles: {min_tiles}."
+                )
+            _warn(
+                f"User requested tiling (--tile {ctx.args.tile}). Tiling mosaic in {ctx.args.tile} tiles. "
+                "Generating NITF RPC for each tile."
+            )
+            _build_tile_rpc(image_id, full_img, full_cam, ctx.args.tile)
+            continue
+
+        if length_m is not None and length_m > MAX_NITF_LENGTH_M:
+            if tile_count_satisfies_rpc00b(w, h, 2, FORCED_TILE_OVERLAP, RPC00B_MAX_OFF_DEFAULT):
+                _warn(
+                    f"Estimated NITF length for {image_id} is {length_m/1000.0:.1f} km (> 55.0 km). "
+                    "Tiling mosaic in 2 tiles and generating NITF RPC for each tile."
+                )
+                _build_tile_rpc(image_id, full_img, full_cam, 2)
+            else:
+                min_tiles = min_tiles_for_rpc00b(w, h, FORCED_TILE_OVERLAP, RPC00B_MAX_OFF_DEFAULT)
+                _warn(
+                    f"Estimated NITF length for {image_id} is {length_m/1000.0:.1f} km (> 55.0 km), "
+                    f"but 2 tiles are not RPC00B-safe. Using {min_tiles} tiles instead."
+                )
+                _build_tile_rpc(image_id, full_img, full_cam, min_tiles)
+            continue
+
+        if dims_ok:
+            _warn("KH9 Mosaic dims valid for RPC generation. Generating NITF  RPC for whole Mosaic")
+            _build_mosaic_rpc(image_id, full_img, full_cam)
+        else:
+            auto_tiles = max(4, min_tiles_for_rpc00b(w, h, FORCED_TILE_OVERLAP, RPC00B_MAX_OFF_DEFAULT))
+            _warn(
+                f"KH9 Mosaic too large for RPC generation. Tiling mosaic in {auto_tiles} tiles. "
+                "Generating NITF RPC for each tile."
+            )
+            _build_tile_rpc(image_id, full_img, full_cam, auto_tiles)
+
+    if not ctx.args.dry_run:
+        post_done = paths.report_dir / "PAIR_POSTPROCESSING_DONE.txt"
+        post_done.write_text(
+            f"pair={pair_name}\ncompleted_at={datetime.now().isoformat()}\n",
+            encoding="utf-8",
+        )
+        remove_dir_if_empty(paths.rpc_mosaic_dir)
+    _ok(f"Pair RPC completed: {pair_name}")
     return True
 
 
@@ -2677,6 +3576,46 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     )
     # Backward-compatible legacy alias; hidden from help.
     ap.add_argument("--tiles", type=int, default=None, help=argparse.SUPPRESS)
+    ap.add_argument(
+        "--aoi-path",
+        default=None,
+        help=(
+            "Optional AOI vector (shp/geojson/gpkg). If set, run AOI-driven minimum-tile "
+            "RPC generation with buffered AOI coverage checks."
+        ),
+    )
+    ap.add_argument(
+        "--aoi-layer",
+        default=None,
+        help="Optional AOI layer name (for multi-layer vector datasets).",
+    )
+    ap.add_argument(
+        "--aoi-buffer-m",
+        type=float,
+        default=5000.0,
+        help="AOI buffer distance in meters applied to AOI geometry before intersection (default: 5000).",
+    )
+    ap.add_argument(
+        "--rpc-overextend-m",
+        type=float,
+        default=DEFAULT_RPC_OVEREXTEND_M,
+        help=(
+            "Extra meters to add on each side of each AOI tile to compensate for cam2rpc "
+            "edge loss (default: 7000). Tiles are sized so AOI coverage + 2*overextend <= MAX_NITF_LENGTH."
+        ),
+    )
+    ap.add_argument(
+        "--aoi-max-tiles",
+        type=int,
+        default=32,
+        help="Maximum X-tiles to try in AOI optimization (default: 32).",
+    )
+    ap.add_argument(
+        "--aoi-coverage-threshold",
+        type=float,
+        default=0.995,
+        help="Minimum AOI coverage ratio required by selected tiles (default: 0.995).",
+    )
 
     ap.add_argument(
         "--resume",
@@ -2752,6 +3691,15 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         else:
             ap.error("--tile must be used as '--tile' or '--tile N' with N > 0.")
 
+    if args.aoi_path is not None:
+        args.aoi_path = str(Path(args.aoi_path).resolve())
+    if args.aoi_buffer_m < 0:
+        ap.error("--aoi-buffer-m must be >= 0.")
+    if args.aoi_max_tiles < 1:
+        ap.error("--aoi-max-tiles must be >= 1.")
+    if not (0.0 < args.aoi_coverage_threshold <= 1.0):
+        ap.error("--aoi-coverage-threshold must be in (0, 1].")
+
     return args
 
 
@@ -2810,13 +3758,6 @@ def resolve_pairs(ctx: RunContext) -> List[PairCandidate]:
             raise RuntimeError(f"Rejected same-frame manual pair: {img1} {img2}")
         _ok(f"Manual pair selected: {img1} {img2}")
         return [PairCandidate(img1=img1, img2=img2, overlap_area=0.0, overlap_ratio1=0.0, overlap_ratio2=0.0, overlap_iou=0.0)]
-
-    if a.auto_pairing:
-        _warn("⚠️ --auto-pairing enabled. Recomputing one-to-one pairs from mosaics.")
-        pairs = compute_auto_pairs(ctx.mosaics_root)
-        write_pair_config(ctx.pair_config, pairs)
-        _ok(f"Auto-pairing wrote config: {ctx.pair_config}")
-        return [p for p in pairs if p.enabled]
 
     if ctx.pair_config.is_file():
         _warn("⚠️ pair_config.yaml found. Using imagery pairing according to this file")
@@ -3024,37 +3965,29 @@ def main(argv: Sequence[str]) -> int:
         ensure_dir(ctx.results_asp_root)
         ensure_dir(ctx.results_rpc_root)
         if args.mode not in {"mosaic", "both"}:
-            _warn("Stage B1 supports only mosaic mode.")
+            _warn("Stage C1 supports only mosaic mode.")
             return 0
 
-        _section("Stage B1 - Pair Selection")
+        args.stage_scope = "postprocessing_only"
         pairs = resolve_pairs(ctx)
         if not pairs:
             raise RuntimeError("No valid pairs to process.")
 
-        if args.pairs_out_json:
-            import json
+        _section(f"Stage C1 - Process Pairs ({len(pairs)})")
+        processed_pairs = 0
+        skipped_pairs = 0
+        iterable = tqdm(pairs, desc="Pairs", unit="pair") if tqdm else pairs
+        for pair in iterable:
+            ok = process_pair_rpc_only(ctx, pair)
+            if ok:
+                processed_pairs += 1
+            else:
+                skipped_pairs += 1
 
-            out_path = Path(args.pairs_out_json).resolve()
-            ensure_dir(out_path.parent)
-            payload = [
-                {
-                    "img1": p.img1,
-                    "img2": p.img2,
-                    "enabled": p.enabled,
-                    "overlap_area": p.overlap_area,
-                    "overlap_ratio1": p.overlap_ratio1,
-                    "overlap_ratio2": p.overlap_ratio2,
-                    "overlap_iou": p.overlap_iou,
-                }
-                for p in pairs
-            ]
-            out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            _ok(f"Wrote selected pairs JSON: {out_path}")
-        else:
-            for p in pairs:
-                _ok(f"Pair: {p.img1} {p.img2}")
-        _ok(f"Selected pairs: {len(pairs)}")
+        if processed_pairs == 0:
+            raise RuntimeError("No pairs could be postprocessed for RPC/NITF generation.")
+        _ok(f"Processed pairs: {processed_pairs}")
+        _ok(f"Skipped pairs: {skipped_pairs}")
 
     except subprocess.CalledProcessError as exc:
         _err(f"Command failed with exit code {exc.returncode}: {_cmd_str(exc.cmd)}")

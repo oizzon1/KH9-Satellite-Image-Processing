@@ -27,7 +27,7 @@ from tkinter.scrolledtext import ScrolledText
 REPO_ROOT = Path(__file__).resolve().parent
 PIPELINE = REPO_ROOT / "KH_pipeline.py"
 STAGE_D1 = REPO_ROOT / "kh_modules" / "kh_ortho_postprocessing" / "stage_d1_ortho_validation.py"
-STAGE_D2 = REPO_ROOT / "kh_modules" / "kh_ortho_postprocessing" / "stage_d2_lso_tiling.py"
+STAGE_D2 = REPO_ROOT / "kh_modules" / "kh_ortho_postprocessing" / "stage_d2_ortho_tiling.py"
 
 # Visual palette (petrol-based)
 PETROL_BG = "#0D3B46"
@@ -74,8 +74,9 @@ PIPELINE_STAGES = [
     ("A2", "Build Footprints",      r"Stage A2"),
     ("A3", "Crop / Rotate",         r"Stage A3"),
     ("A4", "Build Mosaics",         r"Stage A4"),
-    ("B1", "Pair Selection",        r"Stage B1"),
-    ("B2", "Pair Refinement / BA",  r"Stage B2"),
+    ("A5", "Sync Aux Files",        r"Stage A5"),
+    ("A6", "Pair Selection",        r"Stage A6"),
+    ("B1", "Pair Refinement / BA",  r"Stage B1"),
     ("C1", "NITF / RPC Gen",        r"Stage C1"),
     ("C2", "RPC Refinement",        r"Stage C2"),
 ]
@@ -84,7 +85,7 @@ PIPELINE_STAGES = [
 class PipelineGui:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("KH-9 Processing Pipeline")
+        self.root.title("KH-9 Satellite Photogrammetric Processing")
         self.root.geometry("1280x780")
         self.root.minsize(900, 560)
         self.root.configure(bg=PETROL_BG)
@@ -121,6 +122,9 @@ class PipelineGui:
         self.skip_proc_var = tk.BooleanVar(value=False)
         self.skip_post_var = tk.BooleanVar(value=False)
 
+        # Stage A options
+        self.measure_border_var = tk.BooleanVar(value=False)
+
         # Stage B
         self.use_gcp_var = tk.BooleanVar(value=False)
         self.post_translate_var = tk.BooleanVar(value=False)
@@ -130,8 +134,10 @@ class PipelineGui:
         # Stage C
         self.no_rpc_refine_var = tk.BooleanVar(value=False)
         self.rpc_order_var = tk.StringVar(value="1")
+        self.aoi_name_var = tk.StringVar(value="")
         self.aoi_path_var = tk.StringVar(value="")
-        self.aoi_overlap_m_var = tk.StringVar(value="3000")
+        self.nitf_tiling_scheme_var = tk.StringVar(value="")
+        self.tile_overlap_m_var = tk.StringVar(value="3000")
         self.tile_F_cam_var = tk.BooleanVar(value=True)
         self.tile_A_cam_var = tk.BooleanVar(value=False)
 
@@ -147,15 +153,31 @@ class PipelineGui:
         self.d1_expected_epsg_var = tk.StringVar(value="2100")
         self.d1_compute_ce90_var = tk.BooleanVar(value=True)
 
-        self.d2_aoi_path_var = tk.StringVar(value="")
-        self.d2_lso_scheme_var = tk.StringVar(
+        # D2 — Ortho Tiling (full ortho_tiler functionality)
+        self.d2_orthos_dir_var = tk.StringVar(value="")
+        self.d2_ortho_files_list: list[str] = []  # explicit file list
+        self.d2_tiling_scheme_var = tk.StringVar(
             value=str(REPO_ROOT / "data" / "aux_files" / "LSO_Tile_Scheme" / "LSO_EGSA.shp")
         )
+        self.d2_assign_crs_var = tk.StringVar(value="")
+        self.d2_assign_scheme_crs_var = tk.StringVar(value="")
+        self.d2_assign_aoi_crs_var = tk.StringVar(value="")
+        self.d2_aoi_path_var = tk.StringVar(value="")
+        self.d2_aoi_mode_var = tk.StringVar(value="whole")
+        self.d2_aoi_feature_field_var = tk.StringVar(value="")
+        self.d2_naming_mode_var = tk.StringVar(value="auto")
+        self.d2_naming_field_var = tk.StringVar(value="")
+        self.d2_naming_prefix_var = tk.StringVar(value="")
+        self.d2_naming_suffix_var = tk.StringVar(value="")
         self.d2_out_dir_var = tk.StringVar(
             value="/mnt/d/Work/KH9_BaseMaps_GR/Deliverable_Tiles_LSO_Scheme"
         )
-        self.d2_target_epsg_var = tk.StringVar(value="2100")
-        self.d2_jp2_quality_var = tk.StringVar(value="25")
+        self.d2_output_folder_name_var = tk.StringVar(value="")
+        self.d2_whole_mosaic_name_var = tk.StringVar(value="")
+        self.d2_target_crs_var = tk.StringVar(value="2100")
+        self.d2_tile_format_var = tk.StringVar(value="GeoTIFF (.tif)")
+        self.d2_mosaic_format_var = tk.StringVar(value="GeoTIFF (.tif)")
+        self.d2_histogram_match_var = tk.BooleanVar(value=False)
         self.d2_overwrite_var = tk.BooleanVar(value=False)
 
         # Paths (only the ones a user may actually need to change)
@@ -266,43 +288,99 @@ class PipelineGui:
         top_row = ttk.Frame(top, style="App.TFrame")
         top_row.pack(fill=tk.X, pady=(0, 4))
 
-        # Left: pair selection + scope
-        pair_frame = ttk.LabelFrame(top_row, text="Pair Selection", style="App.TLabelframe", padding=8)
+        # Left: AOI + pair selection
+        pair_frame = ttk.LabelFrame(top_row, text="AOI & Pair Selection", style="App.TLabelframe", padding=8)
         pair_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 4))
 
-        r = 0
-        ttk.Label(pair_frame, text="img1 (F-cam)", style="App.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
-        ttk.Entry(pair_frame, textvariable=self.img1_var, width=32, style="App.TEntry").grid(row=r, column=1, sticky="we", padx=4, pady=2)
-        ttk.Button(pair_frame, text="Browse", style="App.TButton", command=lambda: self._pick_image_id(self.img1_var)).grid(row=r, column=2, padx=4, pady=2)
-        ttk.Label(pair_frame, text="img2 (A-cam)", style="App.TLabel").grid(row=r, column=3, sticky="w", padx=(12, 4), pady=2)
-        ttk.Entry(pair_frame, textvariable=self.img2_var, width=32, style="App.TEntry").grid(row=r, column=4, sticky="we", padx=4, pady=2)
-        ttk.Button(pair_frame, text="Browse", style="App.TButton", command=lambda: self._pick_image_id(self.img2_var)).grid(row=r, column=5, padx=4, pady=2)
-        r += 1
+        # ── Left column: AOI + Image selectors ──
+        left_col = ttk.Frame(pair_frame, style="App.TFrame")
+        left_col.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        ttk.Label(pair_frame, text="Run scope", style="App.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        r = 0
+        ttk.Label(left_col, text="AOI", style="App.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        aoi_names = [""] + self._discover_aoi_names()
+        self._aoi_combo = ttk.Combobox(
+            left_col, textvariable=self.aoi_name_var,
+            values=aoi_names, state="readonly", width=30, style="App.TCombobox",
+        )
+        self._aoi_combo.grid(row=r, column=1, sticky="w", padx=4, pady=2)
+        self._aoi_combo.bind("<<ComboboxSelected>>", self._on_aoi_selected)
+        ttk.Button(left_col, text="Custom", style="App.TButton", command=self._pick_custom_aoi).grid(row=r, column=2, padx=4, pady=2)
+
+        r += 1
+        ttk.Label(left_col, text="img1 (F-cam)", style="App.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        self._img1_combo = ttk.Combobox(
+            left_col, textvariable=self.img1_var,
+            values=[], width=30, style="App.TCombobox",
+        )
+        self._img1_combo.grid(row=r, column=1, sticky="w", padx=4, pady=2)
+        self._img1_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_command_preview())
+        self._img1_combo.bind("<KeyRelease>", lambda _e: self._refresh_command_preview())
+        ttk.Button(left_col, text="Browse", style="App.TButton", command=lambda: self._pick_image_id(self.img1_var)).grid(row=r, column=2, padx=4, pady=2)
+
+        r += 1
+        ttk.Label(left_col, text="img2 (A-cam)", style="App.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        self._img2_combo = ttk.Combobox(
+            left_col, textvariable=self.img2_var,
+            values=[], width=30, style="App.TCombobox",
+        )
+        self._img2_combo.grid(row=r, column=1, sticky="w", padx=4, pady=2)
+        self._img2_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_command_preview())
+        self._img2_combo.bind("<KeyRelease>", lambda _e: self._refresh_command_preview())
+        ttk.Button(left_col, text="Browse", style="App.TButton", command=lambda: self._pick_image_id(self.img2_var)).grid(row=r, column=2, padx=4, pady=2)
+
+        r += 1
+        ttk.Button(
+            left_col, text="Refresh Pairing", style="GCP.TButton",
+            command=self._run_refresh_pairing,
+        ).grid(row=r, column=1, sticky="w", padx=4, pady=(6, 0))
+        r += 1
+        ttk.Label(
+            left_col, text="Use first when new images are added in the pipeline",
+            style="Muted.TLabel",
+        ).grid(row=r, column=1, columnspan=2, sticky="w", padx=4, pady=(0, 2))
+
+        left_col.columnconfigure(1, weight=1)
+
+        # ── Right column: Scope + Mode ──
+        sep = ttk.Separator(pair_frame, orient=tk.VERTICAL)
+        sep.pack(side=tk.LEFT, fill=tk.Y, padx=6)
+
+        right_col = ttk.Frame(pair_frame, style="App.TFrame")
+        right_col.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 4))
+
+        rr = 0
+        ttk.Label(right_col, text="Run scope", style="App.TLabel").grid(row=rr, column=0, sticky="w", padx=4, pady=2)
         scope_cb = ttk.Combobox(
-            pair_frame, textvariable=self.scope_var,
+            right_col, textvariable=self.scope_var,
             values=[
                 "Full pipeline",
                 "Preprocess only (A)",
+                "Repreprocess single image (A)",
+                "Build Pair DEMs (A7 only)",
                 "Process + Postprocess (B+C)",
                 "Postprocess only (C)",
                 "Regenerate NITFs (C1 only)",
                 "RPC refinement only (C2 only)",
                 "Custom",
             ],
-            state="readonly", width=32, style="App.TCombobox",
+            state="readonly", width=28, style="App.TCombobox",
         )
-        scope_cb.grid(row=r, column=1, sticky="w", padx=4, pady=2)
+        scope_cb.grid(row=rr, column=1, sticky="w", padx=4, pady=2)
         scope_cb.bind("<<ComboboxSelected>>", lambda _e: self._set_scope_preset(self.scope_var.get()))
 
-        ttk.Label(pair_frame, text="Mode", style="App.TLabel").grid(row=r, column=3, sticky="w", padx=(12, 4), pady=2)
-        mode_cb = ttk.Combobox(pair_frame, textvariable=self.mode_var, values=["mosaic", "tile"], state="readonly", width=12, style="App.TCombobox")
-        mode_cb.grid(row=r, column=4, sticky="w", padx=4, pady=2)
+        rr += 1
+        ttk.Label(right_col, text="Mode", style="App.TLabel").grid(row=rr, column=0, sticky="w", padx=4, pady=2)
+        mode_cb = ttk.Combobox(right_col, textvariable=self.mode_var, values=["mosaic", "tile"], state="readonly", width=12, style="App.TCombobox")
+        mode_cb.grid(row=rr, column=1, sticky="w", padx=4, pady=2)
         mode_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_command_preview())
 
-        pair_frame.columnconfigure(1, weight=1)
-        pair_frame.columnconfigure(4, weight=1)
+        rr += 1
+        self._aoi_info_label = ttk.Label(right_col, text="", style="App.TLabel", wraplength=220)
+        self._aoi_info_label.grid(row=rr, column=0, columnspan=2, sticky="w", padx=4, pady=(6, 2))
+
+        # Populate image dropdowns on startup
+        self._populate_image_dropdowns()
 
         # Right: GCP Picker panel
         gcp_frame = ttk.LabelFrame(top_row, text="GCP Picker", style="App.TLabelframe", padding=8)
@@ -422,6 +500,17 @@ class PipelineGui:
         )
         self.output.pack(fill=tk.BOTH, expand=True)
 
+        # Right-click context menu for output (Copy / Select All / Copy All)
+        self._output_menu = tk.Menu(self.output, tearoff=0,
+                                    bg=PETROL_PANEL, fg=TEXT_MAIN,
+                                    activebackground=ACCENT, activeforeground=TEXT_MAIN)
+        self._output_menu.add_command(label="Copy Selection", command=self._copy_output_selection)
+        self._output_menu.add_command(label="Select All", command=self._select_all_output)
+        self._output_menu.add_command(label="Copy All Output", command=self._copy_all_output)
+        self.output.bind("<Button-3>", self._show_output_menu)
+        # Ensure Ctrl+C works for copying selected text
+        self.output.bind("<Control-c>", lambda _e: self._copy_output_selection())
+
         # Configure ANSI colour tags on the text widget.
         for code, (tag_name, fg) in ANSI_COLOUR_MAP.items():
             if not tag_name or tag_name == "ansi_reset":
@@ -529,19 +618,24 @@ class PipelineGui:
     def _build_tab_a(self, frame: ttk.Frame) -> None:
         """Stage A — Preprocessing."""
         self._make_checkbox(frame, "Skip preprocessing (reuse existing mosaics)", self.skip_pre_var).grid(
-            row=0, column=0, columnspan=4, sticky="w", padx=4, pady=(4, 8)
+            row=0, column=0, columnspan=4, sticky="w", padx=4, pady=(4, 4)
         )
+        self._make_checkbox(
+            frame,
+            "Measure borders (open stereo_gui for subset edge measurement before crop)",
+            self.measure_border_var,
+        ).grid(row=1, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 8))
         ttk.Label(frame, text="Processing chain:", style="Panel.TLabel").grid(
-            row=1, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 2)
+            row=2, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 2)
         )
         self._add_step_list(frame, [
-            "Extract raw .tgz archives to individual subsets",
-            "Crop and rotate subsets (correct film orientation)",
-            "Build full-resolution mosaics from cropped subsets",
-            "Build sub16 downsampled mosaics for stereo processing",
-            "Generate initial footprints from image metadata",
-            "Auto-pair selection based on overlap (writes pair_config.yaml)",
-        ], start_row=2)
+            "A1: Extract raw .tgz archives to individual subsets",
+            "A2: Build initial footprints and metadata from image headers",
+            "A3: Crop and rotate subsets (correct film orientation)",
+            "A4: Build full-resolution mosaics + sub16 downsampled versions",
+            "A5: Sync metadata and footprint files to aux directories",
+            "A6: Auto-pair selection based on overlap (writes pair_config.yaml)",
+        ], start_row=3)
 
     def _build_tab_b(self, frame: ttk.Frame) -> None:
         """Stage B — Stereo processing / BA."""
@@ -580,13 +674,13 @@ class PipelineGui:
         )
         r += 1
         self._add_step_list(frame, [
-            "cam_gen: generate initial cameras from corner coordinates + sample TSAI",
-            "mapproject: project sub16 images onto DEM using initial cameras",
-            "BA pass 1: bundle adjustment (extrinsics only) with interest point matching",
-            "dem2gcp: stereo + triangulation for dense GCP extraction (if enabled)",
-            "BA pass 2: bundle adjustment with intrinsics floating + dense GCPs",
-            "Infer full-resolution cameras from refined sub16 cameras",
-            "Generate BA quality report (.md) with convergence + residual statistics",
+            "B1: cam_gen initial cameras from corners + sample TSAI",
+            "B1: mapproject sub16 images onto DEM with initial cameras",
+            "B1: BA pass 1 — extrinsics-only bundle adjustment with IP matching",
+            "B1: dem2gcp — stereo + triangulation for dense GCP extraction (if enabled)",
+            "B1: BA pass 2 — bundle adjustment with intrinsics floating + dense GCPs",
+            "B1: Infer full-resolution cameras from refined sub16 cameras",
+            "B1: Generate BA quality report (.md) with convergence + residual statistics",
         ], start_row=r)
         frame.columnconfigure(2, weight=1)
 
@@ -610,12 +704,20 @@ class PipelineGui:
         order_cb.grid(row=r, column=1, sticky="w", padx=4, pady=2)
         order_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_command_preview())
         r += 1
-        ttk.Label(frame, text="AOI vector", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
-        ttk.Entry(frame, textvariable=self.aoi_path_var, width=60, style="App.TEntry").grid(row=r, column=1, columnspan=2, sticky="we", padx=4, pady=2)
-        ttk.Button(frame, text="Browse", style="App.TButton", command=lambda: self._pick_file(self.aoi_path_var)).grid(row=r, column=3, padx=4, pady=2)
+        ttk.Label(frame, text="NITF tiling scheme (.shp)", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        self._nitf_scheme_entry = ttk.Entry(frame, textvariable=self.nitf_tiling_scheme_var, width=60, style="App.TEntry")
+        self._nitf_scheme_entry.grid(row=r, column=1, columnspan=2, sticky="we", padx=4, pady=2)
+        ttk.Button(
+            frame, text="Browse", style="App.TButton",
+            command=lambda: self._pick_shp_file(self.nitf_tiling_scheme_var),
+        ).grid(row=r, column=3, padx=4, pady=2)
+        # When scheme changes, toggle auto-tiling widgets
+        self.nitf_tiling_scheme_var.trace_add("write", lambda *_: self._toggle_auto_tiling())
         r += 1
-        ttk.Label(frame, text="Tile overlap (m)", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
-        ttk.Entry(frame, textvariable=self.aoi_overlap_m_var, width=10, style="App.TEntry").grid(row=r, column=1, sticky="w", padx=4, pady=2)
+        self._tile_overlap_label = ttk.Label(frame, text="Tile overlap (m)", style="Panel.TLabel")
+        self._tile_overlap_label.grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        self._tile_overlap_entry = ttk.Entry(frame, textvariable=self.tile_overlap_m_var, width=10, style="App.TEntry")
+        self._tile_overlap_entry.grid(row=r, column=1, sticky="w", padx=4, pady=2)
         r += 1
         ttk.Label(frame, text="Create NITF from", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
         _nitf_cam_frame = ttk.Frame(frame)
@@ -676,59 +778,157 @@ class PipelineGui:
         ttk.Button(d1_frame, text="Run D1", style="D.TButton", command=self._run_d1).grid(row=r, column=3, padx=4, pady=2)
         r += 1
 
-        ttk.Label(d1_frame, text="Steps:", style="Panel.TLabel").grid(row=r, column=0, columnspan=4, sticky="w", padx=4, pady=(4, 0))
+        ttk.Label(d1_frame, text="Processing chain:", style="Panel.TLabel").grid(row=r, column=0, columnspan=4, sticky="w", padx=4, pady=(4, 0))
         r += 1
-        for i, step in enumerate([
-            "Scan ortho directory for refined ortho rasters",
-            "Validate CRS, pixel size, geotransform, nodata, valid fraction",
-            "Compute RMSE / CE90 via dense phase-correlation matching against basemap",
-            "Generate per-ortho QC report (JSON + summary)",
-        ]):
-            letter = chr(ord("a") + i)
-            ttk.Label(d1_frame, text=f"  {letter}.  {step}", style="Step.TLabel").grid(
-                row=r + i, column=0, columnspan=4, sticky="w", padx=12, pady=0
-            )
+        self._add_step_list(d1_frame, [
+            "D1: Scan ortho directory for refined ortho rasters",
+            "D1: Validate CRS, pixel size, geotransform, nodata, valid fraction",
+            "D1: Compute RMSE / CE90 via dense matching against basemap",
+            "D1: Generate per-ortho QC report (JSON + summary)",
+        ], start_row=r)
         d1_frame.columnconfigure(2, weight=1)
 
-        # ── D2: LSO Tiling ───────────────────────────────────────────
-        d2_frame = ttk.LabelFrame(frame, text="D2 — LSO Delivery Tiling", style="Panel.TLabelframe", padding=8)
+        # ── D2: Ortho Tiling ─────────────────────────────────────────
+        d2_frame = ttk.LabelFrame(frame, text="D2 — Ortho Tiling", style="Panel.TLabelframe", padding=8)
         d2_frame.pack(fill=tk.X, padx=4, pady=(0, 4))
 
         r = 0
+        # --- Input orthos ---
+        ttk.Label(d2_frame, text="Orthos dir", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        ttk.Entry(d2_frame, textvariable=self.d2_orthos_dir_var, width=46, style="App.TEntry").grid(row=r, column=1, columnspan=2, sticky="we", padx=4, pady=2)
+        _d2_btn_frame = ttk.Frame(d2_frame)
+        _d2_btn_frame.grid(row=r, column=3, padx=4, pady=2)
+        ttk.Button(_d2_btn_frame, text="Dir", style="App.TButton",
+                   command=lambda: self._pick_dir(self.d2_orthos_dir_var)).pack(side="left", padx=(0, 2))
+        ttk.Button(_d2_btn_frame, text="Files", style="App.TButton",
+                   command=self._d2_pick_ortho_files).pack(side="left")
+        r += 1
+        self._d2_files_label = ttk.Label(d2_frame, text="  (or browse individual files)", style="Step.TLabel")
+        self._d2_files_label.grid(row=r, column=0, columnspan=4, sticky="w", padx=8, pady=0)
+        r += 1
+
+        # --- Assign CRS to orthos ---
+        ttk.Label(d2_frame, text="Assign CRS to orthos", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        ttk.Entry(d2_frame, textvariable=self.d2_assign_crs_var, width=10, style="App.TEntry").grid(row=r, column=1, sticky="w", padx=4, pady=2)
+        ttk.Label(d2_frame, text="(EPSG, blank = use embedded)", style="Step.TLabel").grid(row=r, column=2, sticky="w", padx=4, pady=2)
+        r += 1
+
+        ttk.Separator(d2_frame, orient="horizontal").grid(row=r, column=0, columnspan=4, sticky="we", padx=4, pady=4)
+        r += 1
+
+        # --- Tiling scheme ---
+        ttk.Label(d2_frame, text="Tiling scheme", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        ttk.Entry(d2_frame, textvariable=self.d2_tiling_scheme_var, width=46, style="App.TEntry").grid(row=r, column=1, columnspan=2, sticky="we", padx=4, pady=2)
+        ttk.Button(d2_frame, text="Browse", style="App.TButton",
+                   command=lambda: self._pick_file(self.d2_tiling_scheme_var)).grid(row=r, column=3, padx=4, pady=2)
+        r += 1
+        ttk.Label(d2_frame, text="Assign CRS to scheme", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        ttk.Entry(d2_frame, textvariable=self.d2_assign_scheme_crs_var, width=10, style="App.TEntry").grid(row=r, column=1, sticky="w", padx=4, pady=2)
+        ttk.Label(d2_frame, text="(EPSG, blank = use embedded)", style="Step.TLabel").grid(row=r, column=2, sticky="w", padx=4, pady=2)
+        r += 1
+
+        ttk.Separator(d2_frame, orient="horizontal").grid(row=r, column=0, columnspan=4, sticky="we", padx=4, pady=4)
+        r += 1
+
+        # --- AOI + export mode ---
         ttk.Label(d2_frame, text="AOI vector", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
-        ttk.Entry(d2_frame, textvariable=self.d2_aoi_path_var, width=56, style="App.TEntry").grid(row=r, column=1, columnspan=2, sticky="we", padx=4, pady=2)
-        ttk.Button(d2_frame, text="Browse", style="App.TButton", command=lambda: self._pick_file(self.d2_aoi_path_var)).grid(row=r, column=3, padx=4, pady=2)
+        ttk.Entry(d2_frame, textvariable=self.d2_aoi_path_var, width=46, style="App.TEntry").grid(row=r, column=1, columnspan=2, sticky="we", padx=4, pady=2)
+        ttk.Button(d2_frame, text="Browse", style="App.TButton",
+                   command=lambda: self._pick_file(self.d2_aoi_path_var)).grid(row=r, column=3, padx=4, pady=2)
         r += 1
-        ttk.Label(d2_frame, text="LSO scheme", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
-        ttk.Entry(d2_frame, textvariable=self.d2_lso_scheme_var, width=56, style="App.TEntry").grid(row=r, column=1, columnspan=2, sticky="we", padx=4, pady=2)
-        ttk.Button(d2_frame, text="Browse", style="App.TButton", command=lambda: self._pick_file(self.d2_lso_scheme_var)).grid(row=r, column=3, padx=4, pady=2)
+        ttk.Label(d2_frame, text="Assign CRS to AOI", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        ttk.Entry(d2_frame, textvariable=self.d2_assign_aoi_crs_var, width=10, style="App.TEntry").grid(row=r, column=1, sticky="w", padx=4, pady=2)
         r += 1
-        ttk.Label(d2_frame, text="Output dir", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
-        ttk.Entry(d2_frame, textvariable=self.d2_out_dir_var, width=56, style="App.TEntry").grid(row=r, column=1, columnspan=2, sticky="we", padx=4, pady=2)
-        ttk.Button(d2_frame, text="Browse", style="App.TButton", command=lambda: self._pick_dir(self.d2_out_dir_var)).grid(row=r, column=3, padx=4, pady=2)
-        r += 1
-        ttk.Label(d2_frame, text="Target EPSG", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
-        ttk.Entry(d2_frame, textvariable=self.d2_target_epsg_var, width=10, style="App.TEntry").grid(row=r, column=1, sticky="w", padx=4, pady=2)
-        ttk.Label(d2_frame, text="JP2 quality", style="Panel.TLabel").grid(row=r, column=2, sticky="e", padx=4, pady=2)
-        ttk.Entry(d2_frame, textvariable=self.d2_jp2_quality_var, width=6, style="App.TEntry").grid(row=r, column=2, sticky="w", padx=(80, 4), pady=2)
-        self._make_checkbox(d2_frame, "Overwrite", self.d2_overwrite_var, command=lambda: None).grid(
-            row=r, column=2, sticky="e", padx=(0, 60), pady=2
+
+        ttk.Label(d2_frame, text="Export mode", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        self._d2_aoi_mode_combo = ttk.Combobox(
+            d2_frame, textvariable=self.d2_aoi_mode_var, state="readonly", width=36,
+            values=["whole", "whole_mosaic", "per_feature", "per_feature_mosaic"],
         )
+        self._d2_aoi_mode_combo.grid(row=r, column=1, columnspan=2, sticky="w", padx=4, pady=2)
+        r += 1
+
+        ttk.Label(d2_frame, text="Feature name field", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        ttk.Entry(d2_frame, textvariable=self.d2_aoi_feature_field_var, width=20, style="App.TEntry").grid(row=r, column=1, sticky="w", padx=4, pady=2)
+        ttk.Label(d2_frame, text="(for per_feature modes)", style="Step.TLabel").grid(row=r, column=2, sticky="w", padx=4, pady=2)
+        r += 1
+
+        ttk.Separator(d2_frame, orient="horizontal").grid(row=r, column=0, columnspan=4, sticky="we", padx=4, pady=4)
+        r += 1
+
+        # --- Tile naming ---
+        ttk.Label(d2_frame, text="Naming mode", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        self._d2_naming_mode_combo = ttk.Combobox(
+            d2_frame, textvariable=self.d2_naming_mode_var, state="readonly", width=12,
+            values=["auto", "field"],
+        )
+        self._d2_naming_mode_combo.grid(row=r, column=1, sticky="w", padx=4, pady=2)
+        ttk.Label(d2_frame, text="Naming field", style="Panel.TLabel").grid(row=r, column=2, sticky="e", padx=4, pady=2)
+        ttk.Entry(d2_frame, textvariable=self.d2_naming_field_var, width=14, style="App.TEntry").grid(row=r, column=3, sticky="w", padx=4, pady=2)
+        r += 1
+
+        ttk.Label(d2_frame, text="Name prefix", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        ttk.Entry(d2_frame, textvariable=self.d2_naming_prefix_var, width=16, style="App.TEntry").grid(row=r, column=1, sticky="w", padx=4, pady=2)
+        ttk.Label(d2_frame, text="Name suffix", style="Panel.TLabel").grid(row=r, column=2, sticky="e", padx=4, pady=2)
+        ttk.Entry(d2_frame, textvariable=self.d2_naming_suffix_var, width=16, style="App.TEntry").grid(row=r, column=3, sticky="w", padx=4, pady=2)
+        r += 1
+
+        ttk.Separator(d2_frame, orient="horizontal").grid(row=r, column=0, columnspan=4, sticky="we", padx=4, pady=4)
+        r += 1
+
+        # --- Output ---
+        ttk.Label(d2_frame, text="Output dir", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        ttk.Entry(d2_frame, textvariable=self.d2_out_dir_var, width=46, style="App.TEntry").grid(row=r, column=1, columnspan=2, sticky="we", padx=4, pady=2)
+        ttk.Button(d2_frame, text="Browse", style="App.TButton",
+                   command=lambda: self._pick_dir(self.d2_out_dir_var)).grid(row=r, column=3, padx=4, pady=2)
+        r += 1
+
+        ttk.Label(d2_frame, text="Output folder name", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        ttk.Entry(d2_frame, textvariable=self.d2_output_folder_name_var, width=24, style="App.TEntry").grid(row=r, column=1, sticky="w", padx=4, pady=2)
+        ttk.Label(d2_frame, text="Mosaic name", style="Panel.TLabel").grid(row=r, column=2, sticky="e", padx=4, pady=2)
+        ttk.Entry(d2_frame, textvariable=self.d2_whole_mosaic_name_var, width=20, style="App.TEntry").grid(row=r, column=3, sticky="w", padx=4, pady=2)
+        r += 1
+
+        ttk.Label(d2_frame, text="Target CRS", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        self._d2_target_crs_combo = ttk.Combobox(
+            d2_frame, textvariable=self.d2_target_crs_var, width=28,
+            values=["2100", "4326", "32634", "32635", "32734", "32735", "3035", "auto_utm"],
+        )
+        self._d2_target_crs_combo.grid(row=r, column=1, columnspan=2, sticky="w", padx=4, pady=2)
+        r += 1
+
+        ttk.Label(d2_frame, text="Tile format", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        self._d2_tile_fmt_combo = ttk.Combobox(
+            d2_frame, textvariable=self.d2_tile_format_var, state="readonly", width=20,
+            values=["GeoTIFF (.tif)", "JPEG2000 (.jp2)"],
+        )
+        self._d2_tile_fmt_combo.grid(row=r, column=1, sticky="w", padx=4, pady=2)
+        ttk.Label(d2_frame, text="Mosaic format", style="Panel.TLabel").grid(row=r, column=2, sticky="e", padx=4, pady=2)
+        self._d2_mosaic_fmt_combo = ttk.Combobox(
+            d2_frame, textvariable=self.d2_mosaic_format_var, state="readonly", width=20,
+            values=["GeoTIFF (.tif)", "ERDAS Imagine (.img)", "JPEG2000 (.jp2)"],
+        )
+        self._d2_mosaic_fmt_combo.grid(row=r, column=3, sticky="w", padx=4, pady=2)
+        r += 1
+
+        # --- Options row ---
+        _d2_opts = ttk.Frame(d2_frame)
+        _d2_opts.grid(row=r, column=0, columnspan=3, sticky="w", padx=4, pady=2)
+        self._make_checkbox(_d2_opts, "Histogram match", self.d2_histogram_match_var, command=lambda: None).pack(side="left", padx=(0, 12))
+        self._make_checkbox(_d2_opts, "Overwrite", self.d2_overwrite_var, command=lambda: None).pack(side="left", padx=(0, 12))
         ttk.Button(d2_frame, text="Run D2", style="D.TButton", command=self._run_d2).grid(row=r, column=3, padx=4, pady=2)
         r += 1
 
-        ttk.Label(d2_frame, text="Steps:", style="Panel.TLabel").grid(row=r, column=0, columnspan=4, sticky="w", padx=4, pady=(4, 0))
+        ttk.Label(d2_frame, text="Processing chain:", style="Panel.TLabel").grid(row=r, column=0, columnspan=4, sticky="w", padx=4, pady=(4, 0))
         r += 1
-        for i, step in enumerate([
-            "Intersect AOI with LSO tile scheme to find required tiles",
-            "For each LSO tile: mosaic overlapping orthos, clip to tile bounds",
-            "Reproject to target CRS and export as JPEG2000 deliverables",
-            "Generate tile index shapefile + delivery manifest CSV",
-        ]):
-            letter = chr(ord("a") + i)
-            ttk.Label(d2_frame, text=f"  {letter}.  {step}", style="Step.TLabel").grid(
-                row=r + i, column=0, columnspan=4, sticky="w", padx=12, pady=0
-            )
+        self._add_step_list(d2_frame, [
+            "D2: Load ortho images, assign/reproject CRS as needed",
+            "D2: Load tiling scheme + AOI, filter tiles by region",
+            "D2: Mosaic overlapping orthos per tile, clip to tile bounds",
+            "D2: Optional histogram matching across images",
+            "D2: Export tiles (GeoTIFF/JP2) + footprint shapefile + summary CSV",
+            "D2: Optional post-tile mosaicing per AOI feature",
+        ], start_row=r)
         d2_frame.columnconfigure(2, weight=1)
 
     def _build_tab_paths(self, frame: ttk.Frame) -> None:
@@ -816,8 +1016,8 @@ class PipelineGui:
 
         # Module group headers
         groups = [
-            ("A - Preprocessing", ["A1", "A2", "A3", "A4"]),
-            ("B - Stereo / BA", ["B1", "B2"]),
+            ("A - Preprocessing", ["A1", "A2", "A3", "A4", "A5", "A6"]),
+            ("B - Stereo / BA", ["B1"]),
             ("C - NITF / RPC", ["C1", "C2"]),
         ]
         stage_map = {sid: label for sid, label, _ in PIPELINE_STAGES}
@@ -926,7 +1126,7 @@ class PipelineGui:
         clean = re.sub(r"\033\[[0-9;]*m", "", line)
 
         # Detect skipped stages (from --resume or --skip-* flags).
-        # These show up as warn() messages like "Skipping Stage B2 for ..."
+        # These show up as warn() messages like "Skipping Stage B1 for ..."
         # or in timing summary like "Stage A1-A4 ... [SKIPPED: mosaic exists]"
         if "SKIPPED" in clean or "Skipping Stage" in clean:
             for sid, _, pattern in PIPELINE_STAGES:
@@ -951,7 +1151,7 @@ class PipelineGui:
                         self._set_stage(prev_sid, "done")
                 # Mark this stage as running.
                 self._set_stage(sid, "running")
-                # Extract current pair name if present (e.g. "Stage B2 - Pair F023_A024").
+                # Extract current pair name if present (e.g. "Stage B1 - Pair F023_A024").
                 pm = re.search(r"Pair\s+(\S+)", clean)
                 if pm:
                     self._set_status(f"Pipeline running... | Pair: {pm.group(1)}")
@@ -1022,6 +1222,8 @@ class PipelineGui:
         presets = {
             "Full pipeline":                     (False, False, False, False),
             "Preprocess only (A)":               (False, True,  True,  True),
+            "Repreprocess single image (A)":      (False, True,  True,  True),
+            "Build Pair DEMs (A7 only)":         (True,  True,  True,  True),
             "Process + Postprocess (B+C)":       (True,  False, False, False),
             "Postprocess only (C)":              (True,  True,  False, False),
             "Regenerate NITFs (C1 only)":        (True,  True,  False, True),
@@ -1033,6 +1235,8 @@ class PipelineGui:
             self.skip_proc_var.set(skip_b)
             self.skip_post_var.set(skip_c)
             self.no_rpc_refine_var.set(no_rpc)
+        if scope == "Repreprocess single image (A)":
+            self.resume_var.set(False)
         self._refresh_command_preview()
 
     def _on_flag_change(self) -> None:
@@ -1055,7 +1259,7 @@ class PipelineGui:
 
     def _build_cmd(self) -> list[str]:
         py = self._to_wsl_path(self.python_bin.get().strip()) or sys.executable
-        cmd: list[str] = [py, str(PIPELINE)]
+        cmd: list[str] = [py, str(PIPELINE), "--piped-stdin"]
 
         def add(flag: str, val: str) -> None:
             v = val.strip()
@@ -1070,8 +1274,10 @@ class PipelineGui:
         add("--pair-config", self._to_wsl_path(self.pair_config_var.get()))
         add("--final-nitf-root", self._to_wsl_path(self.final_nitf_root_var.get()))
         add("--gcp-dir", self._to_wsl_path(self.gcp_dir_var.get()))
+        add("--aoi-name", self.aoi_name_var.get())
         add("--aoi-path", self._to_wsl_path(self.aoi_path_var.get()))
-        add("--aoi-overlap-m", self.aoi_overlap_m_var.get())
+        add("--nitf-tiling-scheme", self._to_wsl_path(self.nitf_tiling_scheme_var.get()))
+        add("--tile-overlap-m", self.tile_overlap_m_var.get())
         cmd.append("--tile-F-cam" if self.tile_F_cam_var.get() else "--no-tile-F-cam")
         cmd.append("--tile-A-cam" if self.tile_A_cam_var.get() else "--no-tile-A-cam")
         add("--processing-srs", self.processing_srs_var.get())
@@ -1083,12 +1289,16 @@ class PipelineGui:
         cmd.append("--resume" if self.resume_var.get() else "--no-resume")
         if self.skip_pre_var.get():
             cmd.append("--skip-preprocess")
+        if self.measure_border_var.get():
+            cmd.append("--measure-border")
         if self.skip_proc_var.get():
             cmd.append("--skip-process")
         if self.skip_post_var.get():
             cmd.append("--skip-postprocess")
         if self.no_rpc_refine_var.get():
             cmd.append("--no-rpc-refinement")
+        if self.scope_var.get() == "Build Pair DEMs (A7 only)":
+            cmd.append("--build-pair-dems")
         if self.use_gcp_var.get():
             cmd.append("--use-gcp")
         if self.post_translate_var.get():
@@ -1123,14 +1333,82 @@ class PipelineGui:
     def _build_d2_cmd(self) -> list[str]:
         py = self._to_wsl_path(self.python_bin.get().strip()) or sys.executable
         cmd = [py, str(STAGE_D2)]
+
+        # Input orthos: explicit file list takes priority over dir
+        if self.d2_ortho_files_list:
+            cmd.append("--ortho-paths")
+            cmd.extend(self._to_wsl_path(f) for f in self.d2_ortho_files_list)
+        else:
+            orthos_dir = self._to_wsl_path(self.d2_orthos_dir_var.get())
+            if orthos_dir:
+                cmd.extend(["--orthos-dir", orthos_dir])
+
+        # Assign CRS
+        assign_crs = self.d2_assign_crs_var.get().strip()
+        if assign_crs:
+            cmd.extend(["--assign-crs", assign_crs])
+
+        # Tiling scheme (required)
+        scheme = self._to_wsl_path(self.d2_tiling_scheme_var.get())
+        cmd.extend(["--tiling-scheme", scheme])
+
+        assign_scheme = self.d2_assign_scheme_crs_var.get().strip()
+        if assign_scheme:
+            cmd.extend(["--assign-scheme-crs", assign_scheme])
+
+        # AOI
         aoi = self._to_wsl_path(self.d2_aoi_path_var.get())
         if aoi:
             cmd.extend(["--aoi-path", aoi])
-        cmd.extend(["--orthos-dir", self._to_wsl_path(self.d1_orthos_dir_var.get())])
-        cmd.extend(["--lso-scheme", self._to_wsl_path(self.d2_lso_scheme_var.get())])
-        cmd.extend(["--out-dir", self._to_wsl_path(self.d2_out_dir_var.get())])
-        cmd.extend(["--target-epsg", self.d2_target_epsg_var.get().strip() or "2100"])
-        cmd.extend(["--jp2-quality", self.d2_jp2_quality_var.get().strip() or "25"])
+        assign_aoi = self.d2_assign_aoi_crs_var.get().strip()
+        if assign_aoi:
+            cmd.extend(["--assign-aoi-crs", assign_aoi])
+
+        aoi_mode = self.d2_aoi_mode_var.get().strip()
+        if aoi_mode and aoi_mode != "whole":
+            cmd.extend(["--aoi-mode", aoi_mode])
+        feat_field = self.d2_aoi_feature_field_var.get().strip()
+        if feat_field:
+            cmd.extend(["--aoi-feature-field", feat_field])
+
+        # Naming
+        naming_mode = self.d2_naming_mode_var.get().strip()
+        if naming_mode and naming_mode != "auto":
+            cmd.extend(["--naming-mode", naming_mode])
+        naming_field = self.d2_naming_field_var.get().strip()
+        if naming_field:
+            cmd.extend(["--naming-field", naming_field])
+        prefix = self.d2_naming_prefix_var.get()
+        if prefix:
+            cmd.extend(["--naming-prefix", prefix])
+        suffix = self.d2_naming_suffix_var.get()
+        if suffix:
+            cmd.extend(["--naming-suffix", suffix])
+
+        # Output
+        cmd.extend(["--output-dir", self._to_wsl_path(self.d2_out_dir_var.get())])
+        folder_name = self.d2_output_folder_name_var.get().strip()
+        if folder_name:
+            cmd.extend(["--output-folder-name", folder_name])
+        mosaic_name = self.d2_whole_mosaic_name_var.get().strip()
+        if mosaic_name:
+            cmd.extend(["--whole-mosaic-name", mosaic_name])
+
+        # Target CRS
+        target = self.d2_target_crs_var.get().strip() or "2100"
+        cmd.extend(["--target-crs", target])
+
+        # Formats
+        tile_fmt = self.d2_tile_format_var.get()
+        if tile_fmt:
+            cmd.extend(["--tile-format", tile_fmt])
+        mosaic_fmt = self.d2_mosaic_format_var.get()
+        if mosaic_fmt:
+            cmd.extend(["--mosaic-format", mosaic_fmt])
+
+        # Options
+        if self.d2_histogram_match_var.get():
+            cmd.append("--histogram-match")
         if self.d2_overwrite_var.get():
             cmd.append("--overwrite")
         if self.dry_run_var.get():
@@ -1139,6 +1417,34 @@ class PipelineGui:
 
     def _refresh_command_preview(self) -> None:
         self.cmd_preview_var.set(shlex.join(self._build_cmd()))
+
+    def _show_output_menu(self, event: tk.Event) -> None:
+        try:
+            self._output_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self._output_menu.grab_release()
+
+    def _copy_output_selection(self) -> None:
+        """Copy selected text from output widget to clipboard."""
+        try:
+            sel = self.output.get(tk.SEL_FIRST, tk.SEL_LAST)
+        except tk.TclError:
+            return  # no selection
+        if sel:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(sel)
+            self._set_status("Selection copied to clipboard")
+
+    def _select_all_output(self) -> None:
+        self.output.tag_add(tk.SEL, "1.0", tk.END)
+
+    def _copy_all_output(self) -> None:
+        """Copy entire output content to clipboard."""
+        content = self.output.get("1.0", tk.END).rstrip()
+        if content:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(content)
+            self._set_status("All output copied to clipboard")
 
     def _copy_command(self) -> None:
         """Copy the current command preview to the system clipboard."""
@@ -1150,7 +1456,11 @@ class PipelineGui:
         self._set_status("Command copied to clipboard")
 
     def _view_processing_report(self) -> None:
-        """Show the unified processing report in a new window."""
+        """Show the unified processing report in a new window.
+
+        The report shows only the current run status — closing the window
+        deletes the report file so stale results are never displayed.
+        """
         report_path = REPO_ROOT / "results_kh_derivatives" / "processing_report.md"
         if not report_path.is_file():
             messagebox.showinfo("No Report", f"Processing report not found:\n{report_path}")
@@ -1168,6 +1478,15 @@ class PipelineGui:
         txt.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
         txt.insert(tk.END, content)
         txt.config(state=tk.DISABLED)
+
+        def _on_report_close() -> None:
+            try:
+                report_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", _on_report_close)
 
     # ------------------------------------------------------------------
     # Interactive stdin
@@ -1195,12 +1514,242 @@ class PipelineGui:
     # File/dir pickers
     # ------------------------------------------------------------------
 
+    def _discover_aoi_names(self) -> list:
+        """Discover AOI names from data/aoi/ subdirs containing boundary.shp."""
+        aoi_dir = REPO_ROOT / "data" / "aoi"
+        if not aoi_dir.is_dir():
+            return []
+        names = []
+        for sub in sorted(aoi_dir.iterdir()):
+            if sub.is_dir() and any((sub / f"boundary{ext}").is_file() for ext in [".shp", ".geojson", ".gpkg"]):
+                names.append(sub.name)
+        return names
+
+    def _discover_all_image_ids(self) -> list:
+        """Return sorted list of image IDs that have actual source data (tgz or mosaic)."""
+        ids: set = set()
+        # Images with mosaics already built
+        mosaic_dir = REPO_ROOT / "data" / "images" / "mosaics"
+        if mosaic_dir.is_dir():
+            for d in mosaic_dir.iterdir():
+                if d.is_dir() and re.match(r"D\d+C\d+-\d+[AF]\d+", d.name):
+                    ids.add(d.name)
+        # Images with tgz archives (not yet preprocessed)
+        tgz_dir = REPO_ROOT / "data" / "images" / "tgz"
+        if tgz_dir.is_dir():
+            for f in tgz_dir.iterdir():
+                if f.is_file() and f.suffix == ".tgz":
+                    stem = f.stem
+                    if re.match(r"D\d+C\d+-\d+[AF]\d+", stem):
+                        ids.add(stem)
+        return sorted(ids)
+
+    def _ensure_footprints_exist(self) -> None:
+        """Build missing initial footprint shapefiles from metadata for all images with source data."""
+        from kh_modules.kh_preprocessing_module.stage_a2_build_metadata_footprints import (
+            parse_metadata_txt, extract_required, to_float, write_shapefile,
+            OPTIONAL_ATTR_KEYS,
+        )
+
+        meta_dir = REPO_ROOT / "data" / "aux_files" / "metadata"
+        fp_dir = REPO_ROOT / "data" / "aux_files" / "initial_footprints"
+        if not meta_dir.is_dir():
+            return
+
+        available_ids = set(self._discover_all_image_ids())
+        for meta_txt in sorted(meta_dir.glob("*.txt")):
+            image_id = meta_txt.stem
+            if image_id not in available_ids:
+                continue
+            shp_path = fp_dir / f"{image_id}.shp"
+            if shp_path.is_file():
+                continue
+            # Build footprint from metadata
+            try:
+                parsed = parse_metadata_txt(meta_txt)
+                req = extract_required(parsed, meta_txt)
+                corners = [
+                    (to_float(req["nw_lon"], "nw_lon", meta_txt), to_float(req["nw_lat"], "nw_lat", meta_txt)),
+                    (to_float(req["ne_lon"], "ne_lon", meta_txt), to_float(req["ne_lat"], "ne_lat", meta_txt)),
+                    (to_float(req["se_lon"], "se_lon", meta_txt), to_float(req["se_lat"], "se_lat", meta_txt)),
+                    (to_float(req["sw_lon"], "sw_lon", meta_txt), to_float(req["sw_lat"], "sw_lat", meta_txt)),
+                ]
+                opt_attrs = {}
+                for in_key, out_key in OPTIONAL_ATTR_KEYS.items():
+                    val = parsed.get(in_key)
+                    if val is not None:
+                        opt_attrs[out_key] = val
+                write_shapefile(shp_path, req["entity_id"].strip(), corners, attrs=opt_attrs)
+            except Exception:
+                pass  # Skip silently — image just won't appear in filtered list
+
+    def _discover_images_for_aoi(self, aoi_path: str) -> tuple:
+        """Return (f_images, a_images) overlapping the AOI, using initial footprints."""
+        try:
+            from osgeo import ogr
+            ogr.UseExceptions()
+        except ImportError:
+            return self._fallback_split_images(self._discover_all_image_ids())
+
+        # Build any missing footprints first
+        self._ensure_footprints_exist()
+
+        # Load AOI geometry
+        aoi_ds = ogr.Open(aoi_path, 0)
+        if aoi_ds is None:
+            return self._fallback_split_images(self._discover_all_image_ids())
+        aoi_layer = aoi_ds.GetLayer(0)
+        aoi_union = None
+        for feat in aoi_layer:
+            g = feat.GetGeometryRef()
+            if g is not None:
+                aoi_union = g.Clone() if aoi_union is None else aoi_union.Union(g.Clone())
+        aoi_layer.ResetReading()
+        if aoi_union is None or aoi_union.IsEmpty():
+            return self._fallback_split_images(self._discover_all_image_ids())
+
+        # Check each image footprint against AOI
+        fp_dir = REPO_ROOT / "data" / "aux_files" / "initial_footprints"
+        f_images: list = []
+        a_images: list = []
+        for image_id in self._discover_all_image_ids():
+            shp_path = fp_dir / f"{image_id}.shp"
+            if not shp_path.is_file():
+                # Try mosaic footprint as fallback
+                shp_path = REPO_ROOT / "data" / "images" / "mosaics" / image_id / "footprint" / f"{image_id}_footprint.shp"
+            if not shp_path.is_file():
+                continue
+            ds = ogr.Open(str(shp_path), 0)
+            if ds is None:
+                continue
+            lyr = ds.GetLayer(0)
+            feat = lyr.GetNextFeature()
+            if feat is None:
+                continue
+            geom = feat.GetGeometryRef()
+            if geom is None:
+                continue
+            if geom.Intersects(aoi_union):
+                cam_match = re.search(r"([AF])\d+$", image_id)
+                cam = cam_match.group(1) if cam_match else ""
+                if cam == "F":
+                    f_images.append(image_id)
+                elif cam == "A":
+                    a_images.append(image_id)
+            ds = None
+
+        return sorted(f_images), sorted(a_images)
+
+    def _fallback_split_images(self, all_ids: list) -> tuple:
+        """Split image IDs into F and A lists without spatial filtering."""
+        f_ids = [i for i in all_ids if re.search(r"F\d+$", i)]
+        a_ids = [i for i in all_ids if re.search(r"A\d+$", i)]
+        return sorted(f_ids), sorted(a_ids)
+
+    def _populate_image_dropdowns(self, f_images: list | None = None, a_images: list | None = None) -> None:
+        """Update img1/img2 dropdown values (always includes empty first entry)."""
+        if f_images is None or a_images is None:
+            f_images, a_images = self._fallback_split_images(self._discover_all_image_ids())
+        self._img1_combo["values"] = [""] + list(f_images)
+        self._img2_combo["values"] = [""] + list(a_images)
+
+    def _on_aoi_selected(self, _event=None) -> None:
+        """When an AOI is selected from the dropdown, auto-set paths and filter images."""
+        name = self.aoi_name_var.get()
+        if not name:
+            self.aoi_path_var.set("")
+            self._populate_image_dropdowns()
+            self._aoi_info_label.configure(text="")
+            self._refresh_command_preview()
+            return
+        aoi_dir = REPO_ROOT / "data" / "aoi" / name
+        aoi_path = ""
+        for ext in [".shp", ".geojson", ".gpkg"]:
+            boundary = aoi_dir / f"boundary{ext}"
+            if boundary.is_file():
+                aoi_path = str(boundary)
+                break
+        self.aoi_path_var.set(aoi_path)
+
+        # Set per-AOI pair_config if it exists
+        aoi_pc = aoi_dir / "pair_config.yaml"
+        if aoi_pc.is_file():
+            self.pair_config_var.set(str(aoi_pc))
+
+        # Filter images by AOI footprint overlap
+        if aoi_path:
+            f_imgs, a_imgs = self._discover_images_for_aoi(aoi_path)
+            self._populate_image_dropdowns(f_imgs, a_imgs)
+            self._aoi_info_label.configure(
+                text=f"{len(f_imgs)} F + {len(a_imgs)} A images overlap AOI"
+            )
+            # Clear current selections if they're no longer in the filtered list
+            if self.img1_var.get() and self.img1_var.get() not in f_imgs:
+                self.img1_var.set("")
+            if self.img2_var.get() and self.img2_var.get() not in a_imgs:
+                self.img2_var.set("")
+        else:
+            self._populate_image_dropdowns()
+            self._aoi_info_label.configure(text="")
+
+        self._refresh_command_preview()
+
+    def _pick_custom_aoi(self) -> None:
+        """Browse for a custom AOI vector file, bypassing the AOI subdirs."""
+        start = str(REPO_ROOT / "data" / "aoi")
+        p = filedialog.askopenfilename(
+            initialdir=start,
+            filetypes=[("Vector files", "*.shp *.geojson *.gpkg"), ("All files", "*.*")],
+        )
+        if p:
+            wsl_path = self._to_wsl_path(os.path.realpath(p))
+            self.aoi_path_var.set(wsl_path)
+            self.aoi_name_var.set("")  # Clear dropdown since it's a custom AOI
+            # Filter images by this custom AOI
+            f_imgs, a_imgs = self._discover_images_for_aoi(wsl_path)
+            self._populate_image_dropdowns(f_imgs, a_imgs)
+            self._aoi_info_label.configure(
+                text=f"{len(f_imgs)} F + {len(a_imgs)} A images overlap AOI"
+            )
+            self._refresh_command_preview()
+
     def _pick_file(self, var: tk.StringVar) -> None:
         start = self._browse_initial_dir(var.get())
         p = filedialog.askopenfilename(initialdir=start)
         if p:
             var.set(self._to_wsl_path(os.path.realpath(p)))
             self._refresh_command_preview()
+
+    def _d2_pick_ortho_files(self) -> None:
+        """Browse for multiple ortho raster files for D2 tiling."""
+        start = self._browse_initial_dir(self.d2_orthos_dir_var.get())
+        files = filedialog.askopenfilenames(
+            initialdir=start,
+            filetypes=[("Raster files", "*.tif *.tiff *.jp2 *.vrt"), ("All files", "*.*")],
+        )
+        if files:
+            self.d2_ortho_files_list = [self._to_wsl_path(os.path.realpath(f)) for f in files]
+            self._d2_files_label.configure(
+                text=f"  {len(self.d2_ortho_files_list)} file(s) selected"
+            )
+            self.d2_orthos_dir_var.set("")  # clear dir since files take priority
+
+    def _pick_shp_file(self, var: tk.StringVar) -> None:
+        start = self._browse_initial_dir(var.get())
+        p = filedialog.askopenfilename(
+            initialdir=start,
+            filetypes=[("Shapefiles", "*.shp"), ("All files", "*.*")],
+        )
+        if p:
+            var.set(self._to_wsl_path(os.path.realpath(p)))
+            self._refresh_command_preview()
+
+    def _toggle_auto_tiling(self) -> None:
+        """Grey out auto-tiling widgets when a tiling scheme is provided."""
+        has_scheme = bool(self.nitf_tiling_scheme_var.get().strip())
+        state = "disabled" if has_scheme else "normal"
+        self._tile_overlap_entry.configure(state=state)
+        self._refresh_command_preview()
 
     def _pick_dir(self, var: tk.StringVar) -> None:
         start = self._browse_initial_dir(var.get())
@@ -1427,12 +1976,20 @@ class PipelineGui:
         if not STAGE_D2.is_file():
             messagebox.showerror("Missing script", f"Cannot find {STAGE_D2}")
             return
-        aoi = self._to_wsl_path(self.d2_aoi_path_var.get())
-        if not aoi:
-            messagebox.showwarning("Missing AOI", "D2 requires an AOI vector. Set it in the D2 section.")
+        scheme = self._to_wsl_path(self.d2_tiling_scheme_var.get())
+        if not scheme:
+            messagebox.showwarning("Missing input", "D2 requires a tiling scheme. Set it in the D2 section.")
+            return
+        has_orthos = bool(self.d2_ortho_files_list) or bool(self.d2_orthos_dir_var.get().strip())
+        if not has_orthos:
+            messagebox.showwarning("Missing input", "D2 requires ortho images. Set directory or browse files.")
+            return
+        out_dir = self._to_wsl_path(self.d2_out_dir_var.get())
+        if not out_dir:
+            messagebox.showwarning("Missing input", "D2 requires an output directory.")
             return
         cmd = self._build_d2_cmd()
-        self._launch_subprocess(cmd, "D2 LSO Tiling running...")
+        self._launch_subprocess(cmd, "D2 Ortho Tiling running...")
 
     def _run_gcp_picker(self) -> None:
         gcp_picker = REPO_ROOT / "gcp_picker.py"
@@ -1477,6 +2034,30 @@ class PipelineGui:
             cmd.extend(["--dem-raster", dem_path])
 
         self._launch_subprocess(cmd, "GCP Picker running...")
+
+    def _run_refresh_pairing(self) -> None:
+        """Run A6 pair selection only (--refresh-pairing)."""
+        if self.proc is not None and self.proc.poll() is None:
+            messagebox.showwarning("Pipeline running", "A pipeline process is already running.")
+            return
+        if not PIPELINE.is_file():
+            messagebox.showerror("Missing script", f"Cannot find {PIPELINE}")
+            return
+        py = self._to_wsl_path(self.python_bin.get().strip()) or sys.executable
+        cmd = [py, str(PIPELINE), "--mode", "mosaic", "--refresh-pairing",
+               "--skip-preprocess", "--skip-process", "--skip-postprocess",
+               "--no-rpc-refinement", "--resume"]
+        aoi_name = self.aoi_name_var.get().strip()
+        if aoi_name:
+            cmd.extend(["--aoi-name", aoi_name])
+            aoi_path = self._to_wsl_path(self.aoi_path_var.get())
+            if aoi_path:
+                cmd.extend(["--aoi-path", aoi_path])
+        pair_cfg = self._to_wsl_path(self.pair_config_var.get())
+        if pair_cfg:
+            cmd.extend(["--pair-config", pair_cfg])
+        self.cmd_preview_var.set(shlex.join(cmd))
+        self._launch_subprocess(cmd, "Refreshing pairing...")
 
     def _clear_gcp_picker_cache(self) -> None:
         """Remove GCP picker cache, sub-mosaics (except sub16), and other aux files."""

@@ -1440,7 +1440,7 @@ def prep_pair_dem(
     pair_paths: PairRunPaths,
 ) -> Tuple[Path, Path, str]:
     _step(f"Pair DEM build: {img1} x {img2}")
-    script = REPO_ROOT / "kh_modules" / "kh_preprocessing_module" / "stage_a6_build_dem_pair.py"
+    script = REPO_ROOT / "kh_modules" / "kh_preprocessing_module" / "stage_a7_build_dem_pair.py"
     mdir1 = ctx.mosaics_root / img1
     mdir2 = ctx.mosaics_root / img2
     pair_dem_name = derive_pair_dem_name(img1, img2)
@@ -3278,7 +3278,6 @@ def build_pair_paths(ctx: RunContext, pair_name: str) -> PairRunPaths:
     )
     for p in [
         paths.asp_dir,
-        paths.rpc_dir,
         paths.dem_dir,
         paths.cam_dir,
         paths.val0_dir,
@@ -3293,11 +3292,12 @@ def build_pair_paths(ctx: RunContext, pair_name: str) -> PairRunPaths:
         paths.stereo_pass2_dir,
         paths.val2_dir,
         paths.report_dir,
-        paths.rpc_tiles_byimage_dir,
-        paths.rpc_footprints_dir,
-        paths.tmp_rpc_dir,
     ]:
         ensure_dir(p)
+    # rpc_dir and its subdirs (NITF_Images, NITF_footprints, tmp_rpc) are
+    # created on demand by the RPC generation functions.  In AOI mode,
+    # stage_c1 redirects them under <rpc_root>/<aoi>/<pair>/, so eagerly
+    # creating them here would leave stale empty dirs under <rpc_root>/<pair>/.
     return paths
 
 

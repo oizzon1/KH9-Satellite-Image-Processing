@@ -1,0 +1,32 @@
+Entity ID	D3C1213-200366F048
+Acquisition Date	1977/08/29
+Mission	1213-2
+Frame Number	48
+Image Type	Black and White
+Camera	F
+Camera Resolution	2 to 4 feet
+Film Type	6
+Generation	2
+Polarity	Negative
+Operations Number	366
+Download Available	1
+Center Latitude	37°31'01.20"N
+Center Longitude	22°06'43.20"E
+NW Corner Lat	37°52'26.40"N
+NW Corner Long	20°16'51.60"E
+NE Corner Lat	37°22'37.20"N
+NE Corner Long	23°59'49.20"E
+SE Corner Lat	37°09'21.60"N
+SE Corner Long	23°59'42"E
+SW Corner Lat	37°39'46.80"N
+SW Corner Long	20°11'20.40"E
+Center Latitude dec	37.517
+Center Longitude dec	22.112
+NW Corner Lat dec	37.874
+NW Corner Long dec	20.281
+NE Corner Lat dec	37.377
+NE Corner Long dec	23.997
+SE Corner Lat dec	37.156
+SE Corner Long dec	23.995
+SW Corner Lat dec	37.663
+SW Corner Long dec	20.189

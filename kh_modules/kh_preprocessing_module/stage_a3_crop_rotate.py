@@ -94,26 +94,47 @@ def get_part(path: Path) -> str:
 
 
 def parse_xy(value: str) -> tuple[float, float]:
+    """Parse a coordinate pair from user input. Accepts 'x,y' or 'x y'."""
     txt = value.strip()
+    # Strip parentheses, brackets, quotes
+    txt = txt.strip("()[]\"' ")
+    if not txt:
+        raise ValueError("Empty input")
     if "," in txt:
-        xs, ys = txt.split(",", 1)
+        parts = txt.split(",")
+        if len(parts) != 2:
+            raise ValueError(f"Expected exactly 2 comma-separated values, got {len(parts)}")
+        xs, ys = parts
     else:
         parts = txt.split()
         if len(parts) != 2:
-            raise ValueError("Expected 'x,y' or 'x y'")
+            raise ValueError(f"Expected 'x,y' or 'x y', got: {txt!r}")
         xs, ys = parts
-    return float(xs.strip()), float(ys.strip())
+    x = float(xs.strip())
+    y = float(ys.strip())
+    return x, y
+
+
+def _prompt_coord_with_retry(prompt_label: str) -> tuple[float, float]:
+    """Prompt for a single coordinate pair, retrying on invalid input."""
+    while True:
+        raw = input(f"  {prompt_label}: ")
+        try:
+            return parse_xy(raw)
+        except (ValueError, IndexError) as exc:
+            yel(f"  ⚠️  Invalid input: {exc}. Expected format: x,y (e.g. 1234.5,678.2). Try again.")
+
 
 def prompt_manual_points(label: str) -> list[tuple[float, float]]:
-    if sys.stdin is None or (not sys.stdin.isatty()):
-        raise RuntimeError("--manual-corner-coords requires interactive terminal input")
+    if sys.stdin is None:
+        raise RuntimeError("--manual-corner-coords requires stdin (terminal or pipe)")
 
     print(f"\nManual corner input for {label}")
     print("Enter coords as x,y")
-    ul = parse_xy(input("  UL: "))
-    ur = parse_xy(input("  UR: "))
-    br = parse_xy(input("  BR: "))
-    bl = parse_xy(input("  BL: "))
+    ul = _prompt_coord_with_retry("UL")
+    ur = _prompt_coord_with_retry("UR")
+    br = _prompt_coord_with_retry("BR")
+    bl = _prompt_coord_with_retry("BL")
     return [ul, ur, br, bl]
 
 
@@ -122,21 +143,25 @@ def prompt_manual_edge_points(
     *,
     edge: str,
 ) -> tuple[tuple[float, float], tuple[float, float]]:
-    if sys.stdin is None or (not sys.stdin.isatty()):
-        raise RuntimeError("--measure-border requires interactive terminal input")
+    if sys.stdin is None:
+        raise RuntimeError("--measure-border requires stdin (terminal or pipe)")
     if edge not in {"left", "right"}:
         raise RuntimeError(f"Invalid edge: {edge}")
 
     if edge == "left":
-        yel(f"\nManual edge input for {label} (left edge)")
-        yel("Enter coords as x,y")
-        p_top = parse_xy(input("  UL: "))
-        p_bottom = parse_xy(input("  BL: "))
+        yel(f"\n{'─' * 60}")
+        yel(f"Copy-paste image coords from stereo_gui console output to the input bar and press SEND.")
+        yel(f"Enter coords as x,y (e.g. 1234.5,678.2)")
+        yel(f"{'─' * 60}")
+        p_top = _prompt_coord_with_retry("UL")
+        p_bottom = _prompt_coord_with_retry("BL")
     else:
-        yel(f"\nManual edge input for {label} (right edge)")
-        yel("Enter coords as x,y")
-        p_top = parse_xy(input("  UR: "))
-        p_bottom = parse_xy(input("  BR: "))
+        yel(f"\n{'─' * 60}")
+        yel(f"Copy-paste image coords from stereo_gui console output to the input bar and press SEND.")
+        yel(f"Enter coords as x,y (e.g. 1234.5,678.2)")
+        yel(f"{'─' * 60}")
+        p_top = _prompt_coord_with_retry("UR")
+        p_bottom = _prompt_coord_with_retry("BR")
 
     if p_top[1] > p_bottom[1]:
         p_top, p_bottom = p_bottom, p_top
@@ -199,22 +224,30 @@ def measure_edge_points_with_stereo_gui(
     edge: str,
     dry_run: bool,
 ) -> tuple[tuple[float, float], tuple[float, float]]:
-    if sys.stdin is None or (not sys.stdin.isatty()):
-        raise RuntimeError("--measure-border requires interactive terminal input")
+    if sys.stdin is None:
+        raise RuntimeError("--measure-border requires stdin (terminal or pipe)")
     if edge not in {"left", "right"}:
         raise RuntimeError(f"Invalid edge: {edge}")
 
-    yel(f"\n[{now()}] Measure border for {image_path.name} in stereo_gui")
     if edge == "left":
-        yel("Measure only left side: UL, BL")
+        corner_top, corner_bot = "UL", "BL"
     else:
-        yel("Measure only right side: UR, BR")
-    yel("Click/read coordinates in stereo_gui, close GUI, then enter coordinates here.")
+        corner_top, corner_bot = "UR", "BR"
+
+    yel(f"\n{'═' * 60}")
+    yel(f"  MEASURE {edge.upper()} EDGE — {image_path.name}")
+    yel(f"{'═' * 60}")
+    yel(f"  Opening stereo_gui for {image_path.name}...")
+    yel(f"  Measure {corner_top} then {corner_bot} corners in image coords (mouse click).")
+    yel(f"  Close stereo_gui window when done.")
+    yel(f"{'═' * 60}")
+    sys.stdout.flush()
 
     prefix_root.mkdir(parents=True, exist_ok=True)
     out_prefix = prefix_root / image_path.stem
     run([stereo_gui_bin, str(image_path), str(out_prefix)], dry_run=dry_run)
 
+    yel(f"\n  stereo_gui closed for {image_path.name}.")
     return prompt_manual_edge_points(image_path.name, edge=edge)
 
 
@@ -278,6 +311,28 @@ def infer_points_from_right_edge(
     ul = (ur[0] - scale * tx, ur[1] - scale * ty)
     bl = (br[0] - scale * tx, br[1] - scale * ty)
     return [ul, ur, br, bl]
+
+
+def _read_acquisition_date(entity: str) -> str | None:
+    """Read acquisition date from metadata file. Returns date string or None."""
+    meta_dir = Path(__file__).resolve().parents[2] / "data" / "aux_files" / "metadata"
+    meta_file = meta_dir / f"{entity}.txt"
+    if not meta_file.is_file():
+        return None
+    try:
+        for line in meta_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if "\t" in line:
+                key, val = line.split("\t", 1)
+            else:
+                parts = line.split(None, 1)
+                if len(parts) < 2:
+                    continue
+                key, val = parts
+            if key.strip().lower() == "acquisition date":
+                return val.strip()
+    except Exception:
+        pass
+    return None
 
 
 def measurement_file_path(coords_dir: Path, entity: str) -> Path:
@@ -920,6 +975,11 @@ def main(argv: list[str]) -> int:
 
     measured_profiles: dict[str, tuple[list[tuple[float, float]], list[tuple[float, float]], int, int]] = {}
     if args.measure_border:
+        # Track the first measured coords + date for same-date reuse
+        _first_measured_date: str | None = None
+        _first_measured_coords: tuple | None = None  # (ul_a, bl_a, ur_j, br_j)
+        _first_measured_entity: str | None = None
+
         for entity, ent_targets in sorted(targets_by_entity.items()):
             needs_processing = False
             for src in ent_targets:
@@ -937,16 +997,21 @@ def main(argv: list[str]) -> int:
                 for p in sorted(entity_dir.glob("*.tif")):
                     if PART_RE.search(p.name):
                         part_to_path[get_part(p)] = p
-            subset_a = part_to_path.get("a")
-            subset_j = part_to_path.get("j")
-            if subset_a is None or subset_j is None:
+            sorted_parts = sorted(part_to_path.keys())
+            if len(sorted_parts) < 2:
                 raise RuntimeError(
-                    f"--measure-border requires both *_a.tif and *_j.tif for image {entity}. "
-                    f"Found parts: {sorted(part_to_path.keys())}"
+                    f"--measure-border requires at least 2 subsets for image {entity}. "
+                    f"Found parts: {sorted_parts}"
                 )
+            first_part = sorted_parts[0]
+            last_part = sorted_parts[-1]
+            subset_a = part_to_path[first_part]
+            subset_j = part_to_path[last_part]
 
             cache_file = measurement_file_path(subset_corner_coords_dir, entity)
             loaded = False
+
+            # Step 1: try loading from saved cache
             if cache_file.is_file():
                 try:
                     ul_a, bl_a, ur_j, br_j = load_saved_edge_measurements(cache_file)
@@ -954,12 +1019,60 @@ def main(argv: list[str]) -> int:
                     yel(f"[{now()}] Using saved measured coords for {entity}: {cache_file}")
                 except Exception as e:
                     yel(f"[{now()}] Saved measured coords invalid for {entity}: {cache_file} ({e})")
-                    yel(f"[{now()}] Re-measuring coords in stereo_gui for {entity}.")
-            else:
-                yel(f"[{now()}] No saved measured coords for {entity}: {cache_file}")
-                yel(f"[{now()}] Starting stereo_gui measurement for {entity}.")
 
+            # Step 2: if not cached, try reusing from a previously measured same-date image
+            if not loaded and _first_measured_coords is not None:
+                entity_date = _read_acquisition_date(entity)
+                if entity_date and entity_date == _first_measured_date:
+                    # Same acquisition date — reuse coords
+                    ul_a, bl_a, ur_j, br_j = _first_measured_coords
+                    loaded = True
+                    yel(f"[{now()}] ✅ Reusing border coords from {_first_measured_entity} for {entity}")
+                    yel(f"         (same acquisition date: {entity_date})")
+                    # Save to cache so next run picks them up
+                    save_edge_measurements(
+                        cache_file,
+                        entity=entity,
+                        subset_a_name=subset_a.name,
+                        subset_j_name=subset_j.name,
+                        ul_a=ul_a, bl_a=bl_a, ur_j=ur_j, br_j=br_j,
+                        dry_run=args.dry_run,
+                    )
+                elif entity_date and entity_date != _first_measured_date:
+                    # Different acquisition date — ask the user
+                    yel(f"\n[{now()}] ⚠️  {entity} has a different acquisition date ({entity_date})")
+                    yel(f"         Previous image {_first_measured_entity} was from {_first_measured_date}")
+                    yel(f"         Film borders may differ between acquisition dates.")
+                    sys.stdout.flush()
+                    while True:
+                        ans = input("  Re-measure border coords for this image? [y/n]: ").strip().lower()
+                        if ans in {"y", "yes"}:
+                            break
+                        if ans in {"n", "no"}:
+                            # Reuse anyway
+                            ul_a, bl_a, ur_j, br_j = _first_measured_coords
+                            loaded = True
+                            yel(f"[{now()}] Reusing previous coords for {entity} (user choice).")
+                            save_edge_measurements(
+                                cache_file,
+                                entity=entity,
+                                subset_a_name=subset_a.name,
+                                subset_j_name=subset_j.name,
+                                ul_a=ul_a, bl_a=bl_a, ur_j=ur_j, br_j=br_j,
+                                dry_run=args.dry_run,
+                            )
+                            break
+                        yel("  ⚠️  Please answer y or n.")
+
+            # Step 3: if still not loaded, measure interactively
             if not loaded:
+                entity_date = _read_acquisition_date(entity)
+                if _first_measured_coords is None:
+                    yel(f"[{now()}] No saved measured coords for {entity}: {cache_file}")
+                    yel(f"[{now()}] Starting stereo_gui measurement for {entity}.")
+                else:
+                    yel(f"[{now()}] Re-measuring coords in stereo_gui for {entity}.")
+
                 yel(f"[{now()}] Measure borders for {entity}: left on {subset_a.name}, right on {subset_j.name}")
                 ul_a, bl_a = measure_edge_points_with_stereo_gui(
                     subset_a,
@@ -988,6 +1101,12 @@ def main(argv: list[str]) -> int:
                 )
                 if not args.dry_run:
                     yel(f"[{now()}] Saved measured coords for {entity}: {cache_file}")
+
+                # Remember as reference for same-date images
+                if _first_measured_coords is None or (entity_date and entity_date != _first_measured_date):
+                    _first_measured_date = entity_date
+                    _first_measured_coords = (ul_a, bl_a, ur_j, br_j)
+                    _first_measured_entity = entity
 
             points_a = infer_points_from_left_edge(subset_a, ul=ul_a, bl=bl_a)
             points_j = infer_points_from_right_edge(subset_j, ur=ur_j, br=br_j)

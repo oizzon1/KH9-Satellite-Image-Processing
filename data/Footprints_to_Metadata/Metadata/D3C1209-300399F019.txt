@@ -1,0 +1,32 @@
+Entity ID	D3C1209-300399F019
+Acquisition Date	1974/12/30
+Mission	1209-3
+Frame Number	19
+Image Type	Black and White
+Camera	F
+Camera Resolution	2 to 4 feet
+Film Type	6
+Generation	2
+Polarity	Negative
+Operations Number	399
+Download Available	0
+Center Latitude	36°52'33.60"N
+Center Longitude	23°25'15.60"E
+NW Corner Lat	37°00'54"N
+NW Corner Long	22°57'25.20"E
+NE Corner Lat	36°53'24"N
+NE Corner Long	23°55'04.80"E
+SE Corner Lat	36°44'09.60"N
+SE Corner Long	23°53'45.60"E
+SW Corner Lat	36°51'43.20"N
+SW Corner Long	22°55'04.80"E
+Center Latitude dec	36.876
+Center Longitude dec	23.421
+NW Corner Lat dec	37.015
+NW Corner Long dec	22.957
+NE Corner Lat dec	36.89
+NE Corner Long dec	23.918
+SE Corner Lat dec	36.736
+SE Corner Long dec	23.896
+SW Corner Lat dec	36.862
+SW Corner Long dec	22.918

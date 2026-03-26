@@ -1,0 +1,32 @@
+Entity ID	D3C1206-100131F022
+Acquisition Date	1973/07/24
+Mission	1206-1
+Frame Number	22
+Image Type	Black and White
+Camera	F
+Camera Resolution	2 to 4 feet
+Film Type	6
+Generation	2
+Polarity	Negative
+Operations Number	131
+Download Available	1
+Center Latitude	36°56'42"N
+Center Longitude	22°27'36"E
+NW Corner Lat	37°06'57.60"N
+NW Corner Long	21°45'43.20"E
+NE Corner Lat	36°58'15.60"N
+NE Corner Long	23°05'45.60"E
+SE Corner Lat	36°45'14.40"N
+SE Corner Long	23°05'56.40"E
+SW Corner Lat	36°57'39.60"N
+SW Corner Long	21°44'27.60"E
+Center Latitude dec	36.945
+Center Longitude dec	22.46
+NW Corner Lat dec	37.116
+NW Corner Long dec	21.762
+NE Corner Lat dec	36.971
+NE Corner Long dec	23.096
+SE Corner Lat dec	36.754
+SE Corner Long dec	23.099
+SW Corner Lat dec	36.961
+SW Corner Long dec	21.741

@@ -902,8 +902,12 @@ def main():
         if gcp_file is None:
             gcp_file = pair_dir / "dem2gcp" / "dem2gcp.gcp"
         if not gcp_file.is_file():
-            _err(f"dem2gcp file not found: {gcp_file}")
-            sys.exit(1)
+            _warn(
+                f"dem2gcp file not found: {gcp_file}\n"
+                f"  This typically means dem2gcp stereo failed for this pair.\n"
+                f"  Skipping RPC refinement — NITF RPCs will use the unrefined model."
+            )
+            sys.exit(0)
         _step(f"Parsing dem2gcp GCPs: {gcp_file}")
         dem2gcp_points = parse_dem2gcp_file(gcp_file)
         _ok(f"Parsed {len(dem2gcp_points)} GCPs")
