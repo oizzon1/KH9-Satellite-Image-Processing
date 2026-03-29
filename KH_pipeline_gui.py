@@ -124,6 +124,7 @@ class PipelineGui:
 
         # Stage A options
         self.measure_border_var = tk.BooleanVar(value=False)
+        self.skip_pair_dems_var = tk.BooleanVar(value=False)
 
         # Stage B
         self.use_gcp_var = tk.BooleanVar(value=False)
@@ -140,6 +141,7 @@ class PipelineGui:
         self.tile_overlap_m_var = tk.StringVar(value="3000")
         self.tile_F_cam_var = tk.BooleanVar(value=True)
         self.tile_A_cam_var = tk.BooleanVar(value=False)
+        self.no_rpc_west_shift_var = tk.BooleanVar(value=False)
 
         # GCP Picker
         self.gcp_basemap_var = tk.StringVar(value="ESRI WorldImagery")
@@ -624,9 +626,14 @@ class PipelineGui:
             frame,
             "Measure borders (open stereo_gui for subset edge measurement before crop)",
             self.measure_border_var,
-        ).grid(row=1, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 8))
+        ).grid(row=1, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 2))
+        self._make_checkbox(
+            frame,
+            "Skip pair DEM building (A7 — reuse existing pair DEMs)",
+            self.skip_pair_dems_var,
+        ).grid(row=2, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 8))
         ttk.Label(frame, text="Processing chain:", style="Panel.TLabel").grid(
-            row=2, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 2)
+            row=3, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 2)
         )
         self._add_step_list(frame, [
             "A1: Extract raw .tgz archives to individual subsets",
@@ -635,7 +642,8 @@ class PipelineGui:
             "A4: Build full-resolution mosaics + sub16 downsampled versions",
             "A5: Sync metadata and footprint files to aux directories",
             "A6: Auto-pair selection based on overlap (writes pair_config.yaml)",
-        ], start_row=3)
+            "A7: Build pair DEMs (clip source DEM to pair footprint extent)",
+        ], start_row=4)
 
     def _build_tab_b(self, frame: ttk.Frame) -> None:
         """Stage B — Stereo processing / BA."""
@@ -726,6 +734,10 @@ class PipelineGui:
                         command=self._refresh_command_preview).pack(side="left", padx=(0, 12))
         ttk.Checkbutton(_nitf_cam_frame, text="A-Images", variable=self.tile_A_cam_var,
                         command=self._refresh_command_preview).pack(side="left")
+        r += 1
+        ttk.Checkbutton(frame, text="Disable RPC west shift (for edge-of-strip AOIs)",
+                        variable=self.no_rpc_west_shift_var,
+                        command=self._refresh_command_preview).grid(row=r, column=1, columnspan=2, sticky="w", padx=4, pady=2)
         r += 1
         ttk.Label(frame, text="NITF export dir", style="Panel.TLabel").grid(row=r, column=0, sticky="w", padx=4, pady=2)
         ttk.Entry(frame, textvariable=self.final_nitf_root_var, width=60, style="App.TEntry").grid(row=r, column=1, columnspan=2, sticky="we", padx=4, pady=2)
@@ -1280,6 +1292,8 @@ class PipelineGui:
         add("--tile-overlap-m", self.tile_overlap_m_var.get())
         cmd.append("--tile-F-cam" if self.tile_F_cam_var.get() else "--no-tile-F-cam")
         cmd.append("--tile-A-cam" if self.tile_A_cam_var.get() else "--no-tile-A-cam")
+        if self.no_rpc_west_shift_var.get():
+            cmd.append("--no-rpc-west-shift")
         add("--processing-srs", self.processing_srs_var.get())
 
         order_raw = self.rpc_order_var.get().strip()
@@ -1291,6 +1305,8 @@ class PipelineGui:
             cmd.append("--skip-preprocess")
         if self.measure_border_var.get():
             cmd.append("--measure-border")
+        if self.skip_pair_dems_var.get():
+            cmd.append("--skip-pair-dems")
         if self.skip_proc_var.get():
             cmd.append("--skip-process")
         if self.skip_post_var.get():

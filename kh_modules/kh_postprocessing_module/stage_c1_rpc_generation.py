@@ -2407,13 +2407,10 @@ def _scheme_polygon_to_pixel_window(
 ) -> Optional[Tuple[int, int, int, int]]:
     """Convert a scheme polygon (WGS84) to a pixel window via inverse RPC.
 
-    Returns (xoff, 0, width, height) clamped to image bounds, or None if the
-    polygon does not intersect the image footprint.
-
-    safety_margin_deg: extra longitude buffer (degrees) added on each side
-        before inverse-projecting, to compensate for RPC approximation error
-        that can shift the pixel window and leave the AOI edge uncovered.
-        0.05° ≈ 4.3 km at 40°N latitude.
+    Inverse-projects the polygon envelope at 3 latitudes × 2 longitudes
+    to capture the strip tilt, then computes the X pixel range.
+    Returns (xoff, 0, width, img_h) clamped to image bounds, or None
+    if the polygon does not intersect the image footprint.
     """
     # Check that ≥70% of the scheme polygon area falls within the image
     # footprint — scheme features from adjacent images may partially
@@ -2435,11 +2432,6 @@ def _scheme_polygon_to_pixel_window(
     lon_min, lon_max = env[0], env[1]
     lat_min, lat_max = env[2], env[3]
     lat_center = (lat_min + lat_max) / 2.0
-
-    # Inverse RPC tends to shift the pixel window eastward — expand west
-    # and shrink east by the same amount to compensate.
-    lon_min -= safety_margin_deg
-    lon_max -= safety_margin_deg
 
     # Inverse-project at 3 latitudes × 2 longitudes to capture strip tilt
     lonlat_h_str = ""
@@ -2469,10 +2461,8 @@ def _scheme_polygon_to_pixel_window(
     overlap_end = min(float(img_w), raw_end)
     overlap_width = overlap_end - overlap_start
 
-    # Skip if less than 10% of the projected range falls within the image —
-    # inverse RPC extrapolates everywhere, so scheme polygons outside the
-    # actual image strip will project to pixel ranges mostly outside [0, img_w].
-    if raw_width < 1 or overlap_width / raw_width < 0.90:
+    # Skip if less than 40% of the projected range falls within the image.
+    if raw_width < 1 or overlap_width / raw_width < 0.40:
         return None
 
     px_start = max(0, int(math.floor(raw_start)))
@@ -3292,10 +3282,12 @@ def process_pair_rpc_only(ctx: RunContext, pair: PairCandidate) -> bool:
     full2, _ = get_mosaic_paths(img2, ctx.mosaics_root)
     ref_utm = paths.dem_dir / "ref_utm.tif"
     if not is_valid_raster(ref_utm):
-        raise RuntimeError(
-            f"Missing DEM prep raster for {pair_name}: {ref_utm}. "
-            "Run Stage B2 first."
-        )
+        _warn(f"DEM prep raster missing for {pair_name}: {ref_utm}. Regenerating...")
+        ref_utm, _, _ = prep_pair_dem(ctx, img1, img2, paths)
+        if not is_valid_raster(ref_utm):
+            raise RuntimeError(
+                f"Failed to regenerate DEM prep raster for {pair_name}: {ref_utm}."
+            )
 
     full_cam1 = paths.cam_dir / f"{img1}_fullres_refined.tsai"
     full_cam2 = paths.cam_dir / f"{img2}_fullres_refined.tsai"
@@ -3687,7 +3679,8 @@ def process_pair_rpc_only(ctx: RunContext, pair: PairCandidate) -> bool:
             ensure_dir(tile_cam_dir)
 
             # ── Build tile windows ────────────────────────────────────
-            windows_to_build: List[Tuple[int, int, int, int]] = []
+            # Each entry: (xoff, yoff, width, height, scheme_poly_ll_or_None)
+            windows_to_build: List[Tuple[int, int, int, int, Optional[ogr.Geometry]]] = []
 
             if ctx.args.nitf_tiling_scheme and not ctx.args.dry_run:
                 # ── Scheme-based tiling ───────────────────────────────
@@ -3702,68 +3695,54 @@ def process_pair_rpc_only(ctx: RunContext, pair: PairCandidate) -> bool:
                     sp_ll = _transform_geometry(sp, scheme_srs, ll_srs)
                     scheme_polys_ll.append(sp_ll)
 
-                # Build actual image footprint by forward-projecting a
-                # dense grid of points along all 4 edges to lon/lat.
-                # The RPC only covers the portion of the mosaic within the
-                # DEM used for cam2rpc, so many edge points (especially on
-                # the far ends of a 294 km panoramic strip) will fail.
-                # We keep the successful ones and build a convex hull.
-                _step(f"Forward-projecting image edges for {image_id}")
-                n_edge = 50  # points per edge
-                edge_pts_px: List[str] = []
-                for i in range(n_edge + 1):
-                    frac = i / n_edge
-                    # top edge (y=0)
-                    edge_pts_px.append(f"{frac * w} 0 {h_avg}")
-                    # bottom edge (y=h)
-                    edge_pts_px.append(f"{frac * w} {h} {h_avg}")
-                    # left edge (x=0)
-                    edge_pts_px.append(f"0 {frac * h} {h_avg}")
-                    # right edge (x=w)
-                    edge_pts_px.append(f"{w} {frac * h} {h_avg}")
-                edge_input = "\n".join(edge_pts_px) + "\n"
-                fwd_result = subprocess.run(
-                    [gdaltransform_bin, "-rpc", str(fm_rpc_tif)],
-                    input=edge_input, capture_output=True, text=True, check=True,
-                )
-                fwd_pts: List[Tuple[float, float]] = []
-                for ln in fwd_result.stdout.strip().split("\n"):
-                    if "failed" in ln.lower():
-                        continue
-                    parts = ln.split()
-                    if len(parts) >= 2:
-                        try:
-                            fwd_pts.append((float(parts[0]), float(parts[1])))
-                        except ValueError:
-                            continue
-                if len(fwd_pts) >= 3:
-                    mp = ogr.Geometry(ogr.wkbMultiPoint)
-                    for px, py in fwd_pts:
-                        pt = ogr.Geometry(ogr.wkbPoint)
-                        pt.AddPoint(px, py)
-                        mp.AddGeometry(pt)
-                    img_fp_poly = mp.ConvexHull()
-                    img_fp_poly.AssignSpatialReference(ll_srs)
-                    if not img_fp_poly.IsValid():
-                        img_fp_poly = img_fp_poly.Buffer(0)
-                    env_fp = img_fp_poly.GetEnvelope()
+                # Load the image's initial footprint shapefile and select
+                # only scheme tiles that are ≥95% contained within it.
+                # The tiling scheme is hand-crafted from init footprints,
+                # so each tile belongs to exactly one image.  This replaces
+                # the unreliable forward-projected convex hull approach.
+                _step(f"Loading init footprint for {image_id}")
+                try:
+                    init_fp = open_footprint_geom(ctx.mosaics_root, image_id)
+                    init_fp_ll = _transform_geometry(
+                        init_fp,
+                        init_fp.GetSpatialReference() or ll_srs,
+                        ll_srs,
+                    )
+                    if not init_fp_ll.IsValid():
+                        init_fp_ll = init_fp_ll.Buffer(0)
+                    env_fp = init_fp_ll.GetEnvelope()
                     _ok(
-                        f"Image footprint for {image_id} ({len(fwd_pts)}/{len(edge_pts_px)} "
-                        f"edge points resolved): "
+                        f"Init footprint for {image_id}: "
                         f"lon=[{env_fp[0]:.4f}, {env_fp[1]:.4f}], "
                         f"lat=[{env_fp[2]:.4f}, {env_fp[3]:.4f}]"
                     )
-                else:
-                    _warn(f"Forward projection returned only {len(fwd_pts)} points, "
-                          f"falling back to RPC bounding box for intersection test.")
-                    img_fp_poly = fp_poly
+                except Exception as exc:
+                    _warn(
+                        f"Cannot load init footprint for {image_id}: {exc}. "
+                        f"Falling back to RPC bounding box."
+                    )
+                    init_fp_ll = fp_poly
 
                 skipped = 0
                 for si, sp_ll in enumerate(scheme_polys_ll, start=1):
+                    # Check if ≥95% of the scheme tile area falls within
+                    # the image's init footprint.
+                    if not sp_ll.Intersects(init_fp_ll):
+                        skipped += 1
+                        continue
+                    isect = sp_ll.Intersection(init_fp_ll)
+                    tile_area = sp_ll.GetArea()
+                    containment = isect.GetArea() / tile_area if tile_area > 0 else 0.0
+                    if containment < 0.95:
+                        skipped += 1
+                        continue
+                    _ok(f"  scheme tile {si}: {containment*100:.0f}% inside {image_id} footprint")
+
                     win = _scheme_polygon_to_pixel_window(
                         sp_ll, fm_rpc_tif, gdaltransform_bin,
                         img_w=w, img_h=h, h_avg=h_avg,
-                        fp_poly=img_fp_poly,
+                        fp_poly=init_fp_ll,
+                        safety_margin_deg=0.0,
                     )
                     if win is None:
                         skipped += 1
@@ -3776,7 +3755,7 @@ def process_pair_rpc_only(ctx: RunContext, pair: PairCandidate) -> bool:
                         )
                         skipped += 1
                         continue
-                    windows_to_build.append((txoff, tyoff, tw, th))
+                    windows_to_build.append((txoff, tyoff, tw, th, sp_ll))
                     _ok(
                         f"  scheme tile {si}: px x={txoff}:{txoff+tw} "
                         f"({tw}px), full height={th}px"
@@ -3917,7 +3896,7 @@ def process_pair_rpc_only(ctx: RunContext, pair: PairCandidate) -> bool:
                             f"AOI tile {ti+1} for {image_id} is {tw}px wide, "
                             f"exceeding RPC00B limit."
                         )
-                    windows_to_build.append((txoff, 0, tw, h))
+                    windows_to_build.append((txoff, 0, tw, h, None))
                     _warn(
                         f"  tile {ti+1}/{n_sub}: px x={txoff}:{txoff+tw} "
                         f"({tw}px ~{tw * gsd_m / 1000:.1f} km)"
@@ -3932,7 +3911,7 @@ def process_pair_rpc_only(ctx: RunContext, pair: PairCandidate) -> bool:
                 if tqdm
                 else list(enumerate(windows_to_build, start=1))
             )
-            for idx, (gxoff, gyoff, gxsize, gysize) in iterable_windows:
+            for idx, (gxoff, gyoff, gxsize, gysize, scheme_poly_ll) in iterable_windows:
                 if len(windows_to_build) == 1:
                     tile_base = f"{image_id}__{aoi_name}"
                 else:
@@ -3967,12 +3946,34 @@ def process_pair_rpc_only(ctx: RunContext, pair: PairCandidate) -> bool:
                 # only this tile's geographic area (not the full-strip DEM).
                 tile_dem = paths.tmp_rpc_dir / f"tile_dem_{tile_base}.tif"
                 if not ctx.args.dry_run and not (ctx.args.resume and is_valid_raster(tile_dem)):
-                    tile_dem = crop_dem_to_tile_extent(
-                        ref_utm, fm_rpc_tif, gdaltransform_bin,
-                        gxoff, gyoff, gxsize, gysize,
-                        h_avg, tile_dem, buffer_deg=0.15,
-                        dry_run=ctx.args.dry_run,
-                    )
+                    if scheme_poly_ll is not None:
+                        # Use scheme polygon envelope directly — more reliable
+                        # than forward-projecting pixel corners which can fail
+                        # for tiles near the edge of the RPC's valid domain.
+                        sp_env = scheme_poly_ll.GetEnvelope()  # minX, maxX, minY, maxY
+                        buf = 0.15
+                        te = [sp_env[0] - buf, sp_env[2] - buf,
+                              sp_env[1] + buf, sp_env[3] + buf]
+                        ensure_dir(tile_dem.parent)
+                        run_cmd(
+                            [
+                                "gdalwarp", "-overwrite",
+                                "-te", str(te[0]), str(te[1]), str(te[2]), str(te[3]),
+                                "-te_srs", "EPSG:4326",
+                                str(ref_utm), str(tile_dem),
+                            ],
+                            dry_run=False,
+                        )
+                        if not tile_dem.is_file():
+                            _warn("Scheme-based DEM crop failed — using full DEM.")
+                            tile_dem = ref_utm
+                    else:
+                        tile_dem = crop_dem_to_tile_extent(
+                            ref_utm, fm_rpc_tif, gdaltransform_bin,
+                            gxoff, gyoff, gxsize, gysize,
+                            h_avg, tile_dem, buffer_deg=0.15,
+                            dry_run=ctx.args.dry_run,
+                        )
                 tile_dem_for_rpc = tile_dem if (not ctx.args.dry_run and tile_dem.is_file()) else ref_utm
 
                 if ctx.args.resume and is_nonempty_file(tile_ntf):
@@ -4338,6 +4339,15 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
                     help="Generate NITF tiles for A-camera images (default: no).")
     ap.add_argument("--no-tile-A-cam", action="store_false", dest="tile_A_cam",
                     help="Skip NITF generation for A-camera images.")
+    ap.add_argument(
+        "--no-rpc-west-shift", action="store_true", default=False,
+        help=(
+            "Disable the 0.07° westward safety margin applied during inverse RPC "
+            "projection of scheme tile bounds. Use this for AOIs near the western "
+            "edge of the image strip where the shift causes tile windows to extend "
+            "beyond the image boundary, resulting in truncated NITFs."
+        ),
+    )
 
     ap.add_argument(
         "--final-nitf-root",

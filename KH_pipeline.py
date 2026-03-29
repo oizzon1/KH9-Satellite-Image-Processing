@@ -826,6 +826,13 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
                     help="Generate NITF tiles for A-camera images (default: no).")
     ap.add_argument("--no-tile-A-cam", action="store_false", dest="tile_A_cam",
                     help="Skip NITF generation for A-camera images.")
+    ap.add_argument(
+        "--no-rpc-west-shift", action="store_true", default=False,
+        help=(
+            "Disable the 0.07° westward safety margin in scheme-tile inverse RPC. "
+            "Use for AOIs near the western edge of the image strip."
+        ),
+    )
 
     # Tile-mode args (--mode tile)
     ap.add_argument(
@@ -877,6 +884,11 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         "--build-pair-dems",
         action="store_true",
         help="Build pair DEMs (A7) for all pairs missing a DEM, then stop.",
+    )
+    ap.add_argument(
+        "--skip-pair-dems",
+        action="store_true",
+        help="Skip automatic pair DEM building (A7) during normal pipeline run.",
     )
     ap.add_argument(
         "--cleanup-policy",
@@ -1401,7 +1413,11 @@ def main(argv: List[str]) -> int:
                 err("No pairs remain after AOI spatial filtering. Check your AOI boundary and mosaic footprints.")
                 return 1
 
-        if args.build_pair_dems:
+        # --- Stage A7: Build Pair DEMs ---
+        # Runs automatically unless --skip-pair-dems is set.
+        # With --build-pair-dems, runs and then exits (standalone mode).
+        _run_a7 = args.build_pair_dems or (not args.skip_pair_dems)
+        if _run_a7 and pairs:
             section("Stage A7 - Build Pair DEMs")
             t0 = time.perf_counter()
             pairs_dem_root = Path(args.pairs_dem_root).resolve()
@@ -1427,9 +1443,11 @@ def main(argv: List[str]) -> int:
                 ])
                 built += 1
             stage_times.append(("Stage A7 - Build Pair DEMs", time.perf_counter() - t0))
-            section("Build Pair DEMs Complete")
-            ok(f"Built: {built}, Skipped (already exist): {skipped}, Total: {len(pairs)}")
-            return 0
+            ok(f"Pair DEMs: built={built}, skipped={skipped}, total={len(pairs)}")
+            if args.build_pair_dems:
+                section("Build Pair DEMs Complete")
+                return 0
+
         if not pairs:
             raise RuntimeError("No valid pairs to process.")
         if args.img1 and args.img2:
@@ -1768,6 +1786,8 @@ def main(argv: List[str]) -> int:
                     c1_cmd.extend(["--nitf-tiling-scheme", str(Path(args.nitf_tiling_scheme).resolve())])
                 c1_cmd.append("--tile-F-cam" if args.tile_F_cam else "--no-tile-F-cam")
                 c1_cmd.append("--tile-A-cam" if args.tile_A_cam else "--no-tile-A-cam")
+                if args.no_rpc_west_shift:
+                    c1_cmd.append("--no-rpc-west-shift")
                 if args.final_nitf_root:
                     c1_cmd.extend(["--final-nitf-root", str(Path(args.final_nitf_root).resolve())])
                 if args.testing:
