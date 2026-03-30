@@ -138,6 +138,7 @@ class PipelineGui:
         self.aoi_name_var = tk.StringVar(value="")
         self.aoi_path_var = tk.StringVar(value="")
         self.nitf_tiling_scheme_var = tk.StringVar(value="")
+        self.min_scheme_containment_var = tk.StringVar(value="85")
         self.tile_overlap_m_var = tk.StringVar(value="3000")
         self.tile_F_cam_var = tk.BooleanVar(value=True)
         self.tile_A_cam_var = tk.BooleanVar(value=False)
@@ -722,6 +723,11 @@ class PipelineGui:
         # When scheme changes, toggle auto-tiling widgets
         self.nitf_tiling_scheme_var.trace_add("write", lambda *_: self._toggle_auto_tiling())
         r += 1
+        self._min_contain_label = ttk.Label(frame, text="Min scheme containment (%)", style="Panel.TLabel")
+        self._min_contain_label.grid(row=r, column=0, sticky="w", padx=4, pady=2)
+        self._min_contain_entry = ttk.Entry(frame, textvariable=self.min_scheme_containment_var, width=10, style="App.TEntry")
+        self._min_contain_entry.grid(row=r, column=1, sticky="w", padx=4, pady=2)
+        r += 1
         self._tile_overlap_label = ttk.Label(frame, text="Tile overlap (m)", style="Panel.TLabel")
         self._tile_overlap_label.grid(row=r, column=0, sticky="w", padx=4, pady=2)
         self._tile_overlap_entry = ttk.Entry(frame, textvariable=self.tile_overlap_m_var, width=10, style="App.TEntry")
@@ -1289,6 +1295,12 @@ class PipelineGui:
         add("--aoi-name", self.aoi_name_var.get())
         add("--aoi-path", self._to_wsl_path(self.aoi_path_var.get()))
         add("--nitf-tiling-scheme", self._to_wsl_path(self.nitf_tiling_scheme_var.get()))
+        # Convert percentage (GUI) → fraction (CLI)
+        try:
+            _mc_pct = float(self.min_scheme_containment_var.get().strip())
+            cmd.extend(["--min-scheme-containment", str(_mc_pct / 100.0)])
+        except ValueError:
+            pass
         add("--tile-overlap-m", self.tile_overlap_m_var.get())
         cmd.append("--tile-F-cam" if self.tile_F_cam_var.get() else "--no-tile-F-cam")
         cmd.append("--tile-A-cam" if self.tile_A_cam_var.get() else "--no-tile-A-cam")
@@ -1765,6 +1777,9 @@ class PipelineGui:
         has_scheme = bool(self.nitf_tiling_scheme_var.get().strip())
         state = "disabled" if has_scheme else "normal"
         self._tile_overlap_entry.configure(state=state)
+        # Containment is only relevant when a scheme is active
+        scheme_state = "normal" if has_scheme else "disabled"
+        self._min_contain_entry.configure(state=scheme_state)
         self._refresh_command_preview()
 
     def _pick_dir(self, var: tk.StringVar) -> None:

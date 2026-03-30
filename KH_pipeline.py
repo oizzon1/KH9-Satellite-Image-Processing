@@ -817,6 +817,15 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
             "When provided, --tile-overlap-m and --rpc-overextend-m are ignored."
         ),
     )
+    ap.add_argument(
+        "--min-scheme-containment",
+        type=float,
+        default=0.85,
+        help=(
+            "Minimum fraction of a scheme tile inside the image footprint "
+            "to assign that tile to the image (default: 0.85)."
+        ),
+    )
 
     ap.add_argument("--tile-F-cam", action="store_true", default=True,
                     help="Generate NITF tiles for F-camera images (default: yes).")
@@ -979,6 +988,8 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         ap.error("--aoi-max-tiles must be >= 1.")
     if not (0.0 < args.aoi_coverage_threshold <= 1.0):
         ap.error("--aoi-coverage-threshold must be in (0, 1].")
+    if not (0.0 < args.min_scheme_containment <= 1.0):
+        ap.error("--min-scheme-containment must be in (0, 1].")
     if args.tile_overlap_m < 0:
         ap.error("--tile-overlap-m must be >= 0.")
     if args.rpc_overextend_m < 0:
@@ -1784,6 +1795,7 @@ def main(argv: List[str]) -> int:
                         c1_cmd.extend(["--aoi-layer", args.aoi_layer])
                 if args.nitf_tiling_scheme:
                     c1_cmd.extend(["--nitf-tiling-scheme", str(Path(args.nitf_tiling_scheme).resolve())])
+                c1_cmd.extend(["--min-scheme-containment", str(args.min_scheme_containment)])
                 c1_cmd.append("--tile-F-cam" if args.tile_F_cam else "--no-tile-F-cam")
                 c1_cmd.append("--tile-A-cam" if args.tile_A_cam else "--no-tile-A-cam")
                 if args.no_rpc_west_shift:

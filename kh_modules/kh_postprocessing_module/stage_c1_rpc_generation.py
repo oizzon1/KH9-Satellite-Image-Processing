@@ -3741,7 +3741,7 @@ def process_pair_rpc_only(ctx: RunContext, pair: PairCandidate) -> bool:
                     scheme_polys_ll.append(sp_ll)
 
                 # Load the image's initial footprint shapefile and select
-                # only scheme tiles that are ≥95% contained within it.
+                # only scheme tiles with sufficient containment (--min-scheme-containment).
                 # The tiling scheme is hand-crafted from init footprints,
                 # so each tile belongs to exactly one image.  This replaces
                 # the unreliable forward-projected convex hull approach.
@@ -3778,7 +3778,7 @@ def process_pair_rpc_only(ctx: RunContext, pair: PairCandidate) -> bool:
                     isect = sp_ll.Intersection(init_fp_ll)
                     tile_area = sp_ll.GetArea()
                     containment = isect.GetArea() / tile_area if tile_area > 0 else 0.0
-                    if containment < 0.95:
+                    if containment < ctx.args.min_scheme_containment:
                         skipped += 1
                         continue
                     _ok(f"  scheme tile {si}: {containment*100:.0f}% inside {image_id} footprint")
@@ -4396,6 +4396,15 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
             "When provided, auto-tiling options (--tile-overlap-m, --rpc-overextend-m) are ignored."
         ),
     )
+    ap.add_argument(
+        "--min-scheme-containment",
+        type=float,
+        default=0.85,
+        help=(
+            "Minimum fraction of a scheme tile that must fall inside the image "
+            "footprint for the tile to be assigned to that image (default: 0.85)."
+        ),
+    )
 
     ap.add_argument("--tile-F-cam", action="store_true", default=True,
                     help="Generate NITF tiles for F-camera images (default: yes).")
@@ -4507,6 +4516,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         ap.error("--aoi-max-tiles must be >= 1.")
     if not (0.0 < args.aoi_coverage_threshold <= 1.0):
         ap.error("--aoi-coverage-threshold must be in (0, 1].")
+    if not (0.0 < args.min_scheme_containment <= 1.0):
+        ap.error("--min-scheme-containment must be in (0, 1].")
     if args.tile_overlap_m < 0:
         ap.error("--tile-overlap-m must be >= 0.")
 
