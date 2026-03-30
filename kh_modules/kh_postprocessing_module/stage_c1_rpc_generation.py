@@ -2027,7 +2027,19 @@ def build_ntf_rpc(
     out_ntf: Path,
     tmp_dir: Path,
     dry_run: bool,
+    lon_lat_range: Optional[Tuple[float, float, float, float]] = None,
+    height_range: Optional[Tuple[float, float]] = None,
+    num_samples: Optional[int] = None,
 ) -> List[Tuple[float, float]]:
+    """Build NITF with RPC00B from an OpticalBar camera.
+
+    When *lon_lat_range* (lon_min, lat_min, lon_max, lat_max) and
+    *height_range* (h_min, h_max) are provided, cam2rpc uses
+    ``--lon-lat-range`` + ``--height-range`` + ``--datum WGS_1984``
+    instead of ``--dem-file``.  This restricts the RPC fitting domain
+    to a tight geographic area, which is critical for edge tiles where
+    the OpticalBar camera projects far beyond the tile content.
+    """
     ensure_dir(out_ntf.parent)
     ensure_dir(tmp_dir)
 
@@ -2035,20 +2047,30 @@ def build_ntf_rpc(
     tmp_xml = tmp_dir / f"{base}.xml"
     tmp_tif = tmp_dir / f"{base}.tif"
 
-    run_cmd(
-        [
-            cam2rpc_bin,
-            "-t",
-            "opticalbar",
-            str(image_path),
-            str(camera_path),
-            str(tmp_xml),
-            "--dem-file",
-            str(dem_path),
-            "--save-tif-image",
-        ],
-        dry_run=dry_run,
-    )
+    cam2rpc_cmd = [
+        cam2rpc_bin,
+        "-t",
+        "opticalbar",
+        str(image_path),
+        str(camera_path),
+        str(tmp_xml),
+    ]
+    if lon_lat_range is not None and height_range is not None:
+        cam2rpc_cmd += [
+            "--datum", "WGS_1984",
+            "--lon-lat-range",
+            str(lon_lat_range[0]), str(lon_lat_range[1]),
+            str(lon_lat_range[2]), str(lon_lat_range[3]),
+            "--height-range",
+            str(height_range[0]), str(height_range[1]),
+        ]
+    else:
+        cam2rpc_cmd += ["--dem-file", str(dem_path)]
+    if num_samples is not None:
+        cam2rpc_cmd += ["--num-samples", str(num_samples)]
+    cam2rpc_cmd.append("--save-tif-image")
+
+    run_cmd(cam2rpc_cmd, dry_run=dry_run)
 
     corners = corners_from_rpc_raster(
         gdalinfo_bin, gdaltransform_bin, tmp_tif, dry_run=dry_run
@@ -2093,6 +2115,29 @@ def build_ntf_rpc(
             except OSError as e:
                 _warn(f"Could not remove intermediate TIFF {tmp_tif}: {e}")
     return corners
+
+
+def _dem_height_range(dem_path: Path, buffer: float = 100.0) -> Optional[Tuple[float, float]]:
+    """Return (h_min - buffer, h_max + buffer) from the DEM raster."""
+    try:
+        ds = gdal.Open(str(dem_path))
+        if ds is None:
+            return None
+        band = ds.GetRasterBand(1)
+        stats = band.ComputeStatistics(False)  # min, max, mean, std
+        nd = band.GetNoDataValue()
+        h_min, h_max = stats[0], stats[1]
+        if nd is not None and (h_min == nd or h_max == nd):
+            # Fallback: read array and mask nodata
+            arr = band.ReadAsArray()
+            valid = arr[arr != nd] if nd is not None else arr.ravel()
+            if valid.size == 0:
+                return None
+            h_min, h_max = float(valid.min()), float(valid.max())
+        ds = None
+        return (h_min - buffer, h_max + buffer)
+    except Exception:
+        return None
 
 
 # -----------------------------------------------------------------------------
@@ -3976,6 +4021,24 @@ def process_pair_rpc_only(ctx: RunContext, pair: PairCandidate) -> bool:
                         )
                 tile_dem_for_rpc = tile_dem if (not ctx.args.dry_run and tile_dem.is_file()) else ref_utm
 
+                # Compute lon-lat-range from scheme polygon for cam2rpc.
+                # This restricts the RPC fitting domain to the tile's
+                # geographic area, which is critical for edge tiles where
+                # the OpticalBar camera projects far beyond the tile content.
+                tile_lonlat_range = None
+                tile_height_range = None
+                if scheme_poly_ll is not None:
+                    sp_env = scheme_poly_ll.GetEnvelope()  # minX, maxX, minY, maxY
+                    buf_llr = 0.15
+                    tile_lonlat_range = (
+                        sp_env[0] - buf_llr, sp_env[2] - buf_llr,
+                        sp_env[1] + buf_llr, sp_env[3] + buf_llr,
+                    )
+                    if not ctx.args.dry_run and tile_dem_for_rpc.is_file():
+                        tile_height_range = _dem_height_range(tile_dem_for_rpc)
+                    if tile_height_range is None:
+                        tile_height_range = (0.0, 3000.0)
+
                 if ctx.args.resume and is_nonempty_file(tile_ntf):
                     corners_tile = corners_from_rpc_raster(
                         gdalinfo_bin, gdaltransform_bin, tile_ntf, dry_run=ctx.args.dry_run
@@ -3992,6 +4055,9 @@ def process_pair_rpc_only(ctx: RunContext, pair: PairCandidate) -> bool:
                         out_ntf=tile_ntf,
                         tmp_dir=paths.tmp_rpc_dir,
                         dry_run=ctx.args.dry_run,
+                        lon_lat_range=tile_lonlat_range,
+                        height_range=tile_height_range,
+                        num_samples=100,
                     )
                 if not ctx.args.dry_run and not (ctx.args.resume and is_nonempty_file(shp)):
                     write_single_footprint_shp(shp, tile_ntf.stem, corners_tile)
