@@ -562,6 +562,69 @@ def parse_refined_cam_line(corners_file: Path) -> str:
     return lines[-1]
 
 
+def _parse_corners_lonlat(corners_file: Path) -> List[Tuple[float, float]]:
+    """Parse cam_gen corners file → [(lon, lat), ...] for UL, UR, LR, LL."""
+    lonlat_str = parse_refined_cam_line(corners_file)
+    vals = list(map(float, lonlat_str.split()))
+    return [(vals[i], vals[i + 1]) for i in range(0, 8, 2)]
+
+
+def _compute_adaptive_pitch(
+    corners_file: Path,
+    image_width_px: int,
+    sample_pitch: float,
+    focal_length: float,
+    ref_altitude_m: float = 170_000.0,
+) -> Optional[float]:
+    """Compute an adjusted pitch so cam_gen's frame-camera FOV matches the actual
+    ground span from the corner coordinates.
+
+    Returns the adjusted pitch, or None if the default pitch is adequate
+    (ratio within 15% of 1.0).
+    """
+    import math
+
+    corners = _parse_corners_lonlat(corners_file)
+    lons = [c[0] for c in corners]
+    lats = [c[1] for c in corners]
+    mean_lat = sum(lats) / len(lats)
+
+    lon_span_deg = max(lons) - min(lons)
+    actual_width_km = lon_span_deg * 111.32 * math.cos(math.radians(mean_lat))
+
+    total_scan_angle = image_width_px * sample_pitch / focal_length
+    model_width_km = 2 * (ref_altitude_m / 1000.0) * math.tan(total_scan_angle / 2)
+
+    ratio = actual_width_km / model_width_km if model_width_km > 0 else 999.0
+
+    if abs(ratio - 1.0) <= 0.15:
+        return None
+
+    target_half_angle = math.atan(actual_width_km / (2 * ref_altitude_m / 1000.0))
+    new_pitch = 2 * focal_length * target_half_angle / image_width_px
+    return new_pitch
+
+
+def _make_adaptive_sample_tsai(
+    sample_tsai: Path,
+    new_pitch: float,
+    out_dir: Path,
+    tag: str = "adaptive",
+) -> Path:
+    """Create a copy of the sample TSAI with an adjusted pitch value."""
+    text = sample_tsai.read_text(encoding="utf-8")
+    lines_out = []
+    for line in text.splitlines():
+        if line.strip().startswith("pitch"):
+            lines_out.append(f"pitch = {new_pitch:.10g}")
+        else:
+            lines_out.append(line)
+    tmp_path = out_dir / f"sample_sub16_{tag}.tsai"
+    tmp_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path.write_text("\n".join(lines_out) + "\n", encoding="utf-8")
+    return tmp_path
+
+
 # -----------------------------------------------------------------------------
 # Preprocess wrappers
 # -----------------------------------------------------------------------------
@@ -2875,10 +2938,44 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
         _ok("Resume: reuse sub16 initial cameras + cam_gen GCPs (cam_gen skipped)")
     else:
         _step("cam_gen - sub16 initial cameras + corner GCP generation")
+
+        # ── Adaptive pitch ────────────────────────────────────────────
+        base_sample = Path(ctx.args.sample_tsai)
+        sample_pitch = 0.000112
+        focal_length = 1.52
+        try:
+            text = base_sample.read_text(encoding="utf-8")
+            for ln in text.splitlines():
+                if ln.strip().startswith("pitch"):
+                    sample_pitch = float(ln.split("=")[1].strip())
+                elif ln.strip().startswith("f "):
+                    focal_length = float(ln.split("=")[1].strip())
+        except Exception:
+            pass
+
+        w1, _ = image_dims(sub1)
+        w2, _ = image_dims(sub2)
+        ap1 = _compute_adaptive_pitch(c1_file, w1, sample_pitch, focal_length)
+        ap2 = _compute_adaptive_pitch(c2_file, w2, sample_pitch, focal_length)
+
+        if ap1 is not None or ap2 is not None:
+            adaptive_pitch = (ap1 or sample_pitch) if ap2 is None else \
+                             (ap2 or sample_pitch) if ap1 is None else \
+                             (ap1 + ap2) / 2.0
+            _ok(
+                f"Adaptive pitch: {sample_pitch:.6f} → {adaptive_pitch:.6f} "
+                f"(ground span vs model FOV mismatch > 15%)"
+            )
+            adapted_sample = _make_adaptive_sample_tsai(
+                base_sample, adaptive_pitch, paths.cam_dir, tag="adaptive"
+            )
+        else:
+            adapted_sample = base_sample
+
         run_cam_gen(
             sub1,
             c1_file,
-            Path(ctx.args.sample_tsai),
+            adapted_sample,
             ref_utm,
             init1,
             camgen_gcp1,
@@ -2887,7 +2984,7 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
         run_cam_gen(
             sub2,
             c2_file,
-            Path(ctx.args.sample_tsai),
+            adapted_sample,
             ref_utm,
             init2,
             camgen_gcp2,
