@@ -560,7 +560,10 @@ def resolve_magick(bin_hint: str, *, allow_missing: bool = False) -> str:
 def is_valid_raster(path: Path) -> bool:
     if not path.is_file():
         return False
-    ds = gdal.Open(str(path), gdal.GA_ReadOnly)
+    try:
+        ds = gdal.Open(str(path), gdal.GA_ReadOnly)
+    except RuntimeError:
+        return False
     if ds is None:
         return False
     ok = int(ds.RasterXSize) > 0 and int(ds.RasterYSize) > 0

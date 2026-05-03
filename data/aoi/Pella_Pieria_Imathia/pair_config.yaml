@@ -1,11 +1,61 @@
 version: 1
-generated_at: '2026-03-22T03:23:32.206874'
+generated_at: '2026-05-04T00:11:26.497575'
 rules:
   reject_same_frame_number: true
   camera_combo: F-A only
   selection: one_to_one_greedy
   sort_order: overlap_iou desc, overlap_area desc
 pairs:
+- img1: D3C1209-200292F020
+  img2: D3C1209-200292A021
+  pair_name: D3C1209-200292F020_D3C1209-200292A021
+  enabled: true
+  priority: 0
+  overlap_area: 0.19925305113244596
+  overlap_ratio_img1: 0.7658453616904252
+  overlap_ratio_img2: 0.7699113258595108
+  overlap_iou: 0.623209244931219
+  notes: ''
+- img1: D3C1209-200292F017
+  img2: D3C1209-200292A018
+  pair_name: D3C1209-200292F017_D3C1209-200292A018
+  enabled: true
+  priority: 0
+  overlap_area: 0.2004891558988202
+  overlap_ratio_img1: 0.7671641931093877
+  overlap_ratio_img2: 0.7665892614299514
+  overlap_iou: 0.6218977205744177
+  notes: ''
+- img1: D3C1209-200292F016
+  img2: D3C1209-200292A017
+  pair_name: D3C1209-200292F016_D3C1209-200292A017
+  enabled: true
+  priority: 0
+  overlap_area: 0.20078604152191457
+  overlap_ratio_img1: 0.7646035590882371
+  overlap_ratio_img2: 0.7676407800121107
+  overlap_iou: 0.6209020629200365
+  notes: ''
+- img1: D3C1209-200292F019
+  img2: D3C1209-200292A020
+  pair_name: D3C1209-200292F019_D3C1209-200292A020
+  enabled: true
+  priority: 0
+  overlap_area: 0.199215736630081
+  overlap_ratio_img1: 0.7619926393580235
+  overlap_ratio_img2: 0.7696913041028894
+  overlap_iou: 0.6205126092687331
+  notes: ''
+- img1: D3C1209-200292F018
+  img2: D3C1209-200292A019
+  pair_name: D3C1209-200292F018_D3C1209-200292A019
+  enabled: true
+  priority: 0
+  overlap_area: 0.19990246961559147
+  overlap_ratio_img1: 0.7644950899889911
+  overlap_ratio_img2: 0.7666030188814086
+  overlap_iou: 0.6201515793588926
+  notes: ''
 - img1: D3C1213-200366F026
   img2: D3C1213-200366A027
   pair_name: D3C1213-200366F026_D3C1213-200366A027

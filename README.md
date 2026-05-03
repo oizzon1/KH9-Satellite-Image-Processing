@@ -1,7 +1,7 @@
 # KH9 Satellite Image Processing
 
 ## Overview
-This repository hosts a robust pipeline designed for processing declassified KH-9 Hexagon satellite imagery. It leverages the powerful capabilities of the Ames Stereo Pipeline (ASP) and GDAL tools, orchestrated through a modular Python framework. The primary goal is to transform raw KH-9 imagery into high-quality, stereo-derived Digital Elevation Models (DEMs) and orthorectified image products.
+This repository hosts a robust pipeline (30,257 lines of code in 4 modules and 20 scripts) designed for processing declassified KH-9 Hexagon satellite imagery. It leverages the powerful capabilities of the Ames Stereo Pipeline (ASP) and GDAL tools, orchestrated through a modular Python framework. The primary goal is to transform raw KH-9 imagery into high-quality, stereo-derived Digital Elevation Models (DEMs) and orthorectified image products.
 
 The pipeline addresses common challenges in historical imagery processing, such as geometric distortions, by implementing advanced techniques like a 3-pass Bundle Adjustment (BA) strategy and automated dense Ground Control Point (GCP) generation. It supports both whole-mosaic and tile-based processing workflows, providing flexibility and precision for diverse application needs.
 

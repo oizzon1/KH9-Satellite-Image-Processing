@@ -1,11 +1,101 @@
 version: 1
-generated_at: '2026-04-17T22:39:58.383683'
+generated_at: '2026-04-29T10:25:06.752159'
 rules:
   reject_same_frame_number: true
   camera_combo: F-A only
   selection: one_to_one_greedy
   sort_order: overlap_iou desc, overlap_area desc
 pairs:
+- img1: D3C1209-200292F031
+  img2: D3C1209-200292A032
+  pair_name: D3C1209-200292F031_D3C1209-200292A032
+  enabled: true
+  priority: 0
+  overlap_area: 0.1995766321407044
+  overlap_ratio_img1: 0.786242424796727
+  overlap_ratio_img2: 0.7898691463415946
+  overlap_iou: 0.6502352916406068
+  notes: ''
+- img1: D3C1209-200292F032
+  img2: D3C1209-200292A033
+  pair_name: D3C1209-200292F032_D3C1209-200292A033
+  enabled: true
+  priority: 0
+  overlap_area: 0.19908818287278174
+  overlap_ratio_img1: 0.7875837737541557
+  overlap_ratio_img2: 0.7880529577402233
+  overlap_iou: 0.6499176593919174
+  notes: ''
+- img1: D3C1209-200292F029
+  img2: D3C1209-200292A030
+  pair_name: D3C1209-200292F029_D3C1209-200292A030
+  enabled: true
+  priority: 0
+  overlap_area: 0.19984364878834407
+  overlap_ratio_img1: 0.785967560506267
+  overlap_ratio_img2: 0.7879741846498628
+  overlap_iou: 0.6487632867268347
+  notes: ''
+- img1: D3C1209-200292F028
+  img2: D3C1209-200292A029
+  pair_name: D3C1209-200292F028_D3C1209-200292A029
+  enabled: true
+  priority: 0
+  overlap_area: 0.20023373583111667
+  overlap_ratio_img1: 0.7830883596089723
+  overlap_ratio_img2: 0.7899343180118099
+  overlap_iou: 0.6481204247288728
+  notes: ''
+- img1: D3C1209-200292F033
+  img2: D3C1209-200292A034
+  pair_name: D3C1209-200292F033_D3C1209-200292A034
+  enabled: true
+  priority: 0
+  overlap_area: 0.1980271678808936
+  overlap_ratio_img1: 0.7830147383523428
+  overlap_ratio_img2: 0.7872106468786888
+  overlap_iou: 0.6462356293451913
+  notes: ''
+- img1: D3C1209-200292F030
+  img2: D3C1209-200292A031
+  pair_name: D3C1209-200292F030_D3C1209-200292A031
+  enabled: true
+  priority: 0
+  overlap_area: 0.19925692973367354
+  overlap_ratio_img1: 0.7832795954749121
+  overlap_ratio_img2: 0.7852474368865247
+  overlap_iou: 0.6450916756278714
+  notes: ''
+- img1: D3C1206-400523F062
+  img2: D3C1206-400523A063
+  pair_name: D3C1206-400523F062_D3C1206-400523A063
+  enabled: true
+  priority: 0
+  overlap_area: 0.816809301963751
+  overlap_ratio_img1: 0.7624269149725833
+  overlap_ratio_img2: 0.7615625111545593
+  overlap_iou: 0.6155016663285345
+  notes: ''
+- img1: D3C1206-400523F064
+  img2: D3C1206-400523A065
+  pair_name: D3C1206-400523F064_D3C1206-400523A065
+  enabled: true
+  priority: 0
+  overlap_area: 0.809827450464824
+  overlap_ratio_img1: 0.7617223959908088
+  overlap_ratio_img2: 0.7583158154379452
+  overlap_iou: 0.6129231121661785
+  notes: ''
+- img1: D3C1206-400523F063
+  img2: D3C1206-400523A064
+  pair_name: D3C1206-400523F063_D3C1206-400523A064
+  enabled: true
+  priority: 0
+  overlap_area: 0.8130368183379071
+  overlap_ratio_img1: 0.7608123745141314
+  overlap_ratio_img2: 0.7571909565299869
+  overlap_iou: 0.6116000987191922
+  notes: ''
 - img1: D3C1213-200366F039
   img2: D3C1213-200366A040
   pair_name: D3C1213-200366F039_D3C1213-200366A040
@@ -45,34 +135,4 @@ pairs:
   overlap_ratio_img1: 0.727763430192641
   overlap_ratio_img2: 0.7353969019825539
   overlap_iou: 0.5767402479378545
-  notes: ''
-- img1: D3C1206-400523F064
-  img2: D3C1206-400523A065
-  pair_name: D3C1206-400523F064_D3C1206-400523A065
-  enabled: true
-  priority: 0
-  overlap_area: 0.5347255701628497
-  overlap_ratio_img1: 0.6754967229968628
-  overlap_ratio_img2: 0.6832309389828031
-  overlap_iou: 0.514396403201634
-  notes: ''
-- img1: D3C1206-400523F062
-  img2: D3C1206-400523A063
-  pair_name: D3C1206-400523F062_D3C1206-400523A063
-  enabled: true
-  priority: 0
-  overlap_area: 0.5370452624549635
-  overlap_ratio_img1: 0.6754759533910057
-  overlap_ratio_img2: 0.6831906799463683
-  overlap_iou: 0.5143615392109554
-  notes: ''
-- img1: D3C1206-400523F063
-  img2: D3C1206-400523A064
-  pair_name: D3C1206-400523F063_D3C1206-400523A064
-  enabled: true
-  priority: 0
-  overlap_area: 0.5357376793275819
-  overlap_ratio_img1: 0.6739970540053976
-  overlap_ratio_img2: 0.681462247875525
-  overlap_iou: 0.5125264723575791
   notes: ''

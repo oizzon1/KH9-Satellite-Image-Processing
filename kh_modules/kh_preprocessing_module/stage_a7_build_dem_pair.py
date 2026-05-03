@@ -25,9 +25,15 @@ MODE B – mosaic dirs:
         --dem data/dem/GR_EUDEM_WGS84.tif
 
     - Image ID   = mosaic directory name
-    - Footprint  = <mosaic_dir>/footprint/<image_id>_footprint.shp
-    - Corners    = <mosaic_dir>/<image_id>_corner_coords_wgs84.txt
     - Pair name  = auto-derived from image IDs
+    - Corner source priority (applied per image):
+        1. <mosaic_dir>/for_footprint_refinement/<image_id>_mosaic_sub16_for_footprint_refinement.tfwx
+           (+ .tif.aux.xml)  — from manual ArcGIS/QGIS georeferencing.
+           When used, a matching <image_id>_refined_footprint.shp is also written
+           in that same directory, and used as the DEM-clip footprint.
+        2. data/aux_files/metadata/<image_id>.txt (USGS NW/NE/SE/SW corners)
+           When used, the existing <mosaic_dir>/footprint/<image_id>_footprint.shp
+           is used as the DEM-clip footprint.
     - Corner lon/lat string (cam_gen format) is printed and saved to the pair DEM dir
 
 Corner coords file format for MODE B (tab-separated, header line + 4 rows):
@@ -52,10 +58,11 @@ import argparse
 import shutil
 import sys
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 
-from osgeo import gdal, ogr
+from osgeo import gdal, ogr, osr
 
 gdal.UseExceptions()
 ogr.UseExceptions()
@@ -129,62 +136,214 @@ def read_geom(shp_path: Path) -> ogr.Geometry:
     return out
 
 
-def parse_corner_coords(txt_path: Path) -> str:
-    """
-    Parse <image_id>_corner_coords_wgs84.txt (MODE B tab-separated format).
-    Returns cam_gen-ready string: 'lon_UL lat_UL lon_UR lat_UR lon_LR lat_LR lon_LL lat_LL'
-    """
-    order = ["UL", "UR", "LR", "LL"]
-    coords: dict[str, tuple[float, float]] = {}
+# ---------------------------------------------------------------------------
+# Corner-source hierarchy (tfwx → USGS metadata)
+# ---------------------------------------------------------------------------
+# These helpers mirror stage_a6_pair_selection.py so the same priority order
+# applies to cam_gen corner files and to the footprint used for DEM clipping.
 
-    with open(txt_path, encoding="utf-8") as f:
-        for line in f:
-            parts = line.strip().split("\t")
-            if len(parts) >= 3 and parts[0] in order:
-                label = parts[0]
-                lon = float(parts[1])
-                lat = float(parts[2])
-                coords[label] = (lon, lat)
 
-    missing = [k for k in order if k not in coords]
-    if missing:
-        raise ValueError(f"Corner coords file missing entries: {missing} in {txt_path}")
+def _read_world_file(path: Path) -> Tuple[float, float, float, float, float, float]:
+    """Read a .tfw/.tfwx (European decimal commas tolerated). Returns GDAL GT."""
+    vals = [ln.strip().replace(",", ".") for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if len(vals) < 6:
+        raise RuntimeError(f"Invalid world file (need 6 lines): {path}")
+    a = float(vals[0]); d = float(vals[1])
+    b = float(vals[2]); e = float(vals[3])
+    c = float(vals[4]); f = float(vals[5])
+    ulx = c - 0.5 * a - 0.5 * b
+    uly = f - 0.5 * d - 0.5 * e
+    return (ulx, a, b, uly, d, e)
 
-    tokens = []
-    for label in order:
-        lon, lat = coords[label]
-        tokens.extend([str(lon), str(lat)])
+
+def _aux_to_srs(aux_path: Path) -> osr.SpatialReference:
+    """Parse CRS from ArcGIS .aux.xml (WKID or WKT)."""
+    tree = ET.parse(aux_path)
+    root = tree.getroot()
+    wkid = None
+    for tag in ("LatestWKID", "WKID"):
+        elems = list(root.iter(tag))
+        if elems:
+            txt = (elems[-1].text or "").strip()
+            if txt.isdigit():
+                wkid = int(txt)
+                break
+    if wkid is not None:
+        srs = osr.SpatialReference()
+        if srs.ImportFromEPSG(wkid) == 0:
+            return srs
+    for tag in ("WKT", "WKT2"):
+        elems = list(root.iter(tag))
+        if elems:
+            txt = (elems[-1].text or "").strip()
+            if txt:
+                srs = osr.SpatialReference()
+                if srs.ImportFromWkt(txt) == 0:
+                    return srs
+    raise RuntimeError(f"Could not parse CRS from aux.xml: {aux_path}")
+
+
+def _corners_from_gt(
+    gt: Tuple[float, float, float, float, float, float],
+    width: int,
+    height: int,
+    srs: osr.SpatialReference,
+) -> List[Tuple[float, float]]:
+    px = [(0, 0), (width, 0), (width, height), (0, height)]  # UL, UR, LR, LL
+    pts = []
+    for col, row in px:
+        x = gt[0] + col * gt[1] + row * gt[2]
+        y = gt[3] + col * gt[4] + row * gt[5]
+        pts.append((x, y))
+    wgs84 = osr.SpatialReference(); wgs84.ImportFromEPSG(4326)
+    src = srs.Clone()
+    src.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    wgs84.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    if not src.IsSame(wgs84):
+        ct = osr.CoordinateTransformation(src, wgs84)
+        out: List[Tuple[float, float]] = []
+        for x, y in pts:
+            lon, lat, *_ = ct.TransformPoint(x, y)
+            out.append((lon, lat))
+        return out
+    return pts
+
+
+def corners_from_refinement_georef(image_id: str, mosaic_dir: Path) -> Optional[List[Tuple[float, float]]]:
+    """Read corners from manual-georef sidecars in <mosaic_dir>/for_footprint_refinement/."""
+    ref_tif = (
+        mosaic_dir
+        / "for_footprint_refinement"
+        / f"{image_id}_mosaic_sub16_for_footprint_refinement.tif"
+    )
+    tfwx = ref_tif.with_suffix(".tfwx")
+    aux = Path(str(ref_tif) + ".aux.xml")
+    if not ref_tif.is_file() or not tfwx.is_file() or not aux.is_file():
+        return None
+    ds = gdal.Open(str(ref_tif), gdal.GA_ReadOnly)
+    if ds is None:
+        return None
+    w = int(ds.RasterXSize)
+    h = int(ds.RasterYSize)
+    ds = None
+    gt = _read_world_file(tfwx)
+    srs = _aux_to_srs(aux)
+    return _corners_from_gt(gt, w, h, srs)
+
+
+def corners_from_metadata_txt(aux_meta_dir: Path, image_id: str) -> Optional[List[Tuple[float, float]]]:
+    """Read corners from USGS metadata TXT in data/aux_files/metadata/."""
+    p = aux_meta_dir / f"{image_id}.txt"
+    if not p.is_file():
+        return None
+    kv: Dict[str, str] = {}
+    for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if "\t" in line:
+            k, v = line.split("\t", 1)
+        else:
+            parts = line.split(None, 1)
+            if len(parts) < 2:
+                continue
+            k, v = parts
+        kv[k.strip().lower()] = v.strip()
+    required = [
+        "nw corner lat dec", "nw corner long dec",
+        "ne corner lat dec", "ne corner long dec",
+        "se corner lat dec", "se corner long dec",
+        "sw corner lat dec", "sw corner long dec",
+    ]
+    if not all(k in kv for k in required):
+        return None
+    nw = (float(kv["nw corner long dec"]), float(kv["nw corner lat dec"]))
+    ne = (float(kv["ne corner long dec"]), float(kv["ne corner lat dec"]))
+    se = (float(kv["se corner long dec"]), float(kv["se corner lat dec"]))
+    sw = (float(kv["sw corner long dec"]), float(kv["sw corner lat dec"]))
+    return [nw, ne, se, sw]  # UL, UR, LR, LL
+
+
+def corners_to_camgen_str(corners: List[Tuple[float, float]]) -> str:
+    """Format 4 corners (UL,UR,LR,LL) as cam_gen --lon-lat-values string."""
+    if len(corners) != 4:
+        raise RuntimeError(f"Need 4 corners, got {len(corners)}")
+    tokens: List[str] = []
+    for lon, lat in corners:
+        tokens.extend([f"{lon:.15f}", f"{lat:.15f}"])
     return " ".join(tokens)
 
 
-def find_footprint_shp(mosaic_dir: Path, image_id: str) -> Path:
-    """
-    Find footprint shapefile in <mosaic_dir>/footprint/<image_id>_footprint.shp
-    """
-    candidate = mosaic_dir / "footprint" / f"{image_id}_footprint.shp"
-    if candidate.is_file():
-        return candidate
-    # Fallback: any .shp inside footprint subdir
-    fp_dir = mosaic_dir / "footprint"
-    if fp_dir.is_dir():
-        shps = list(fp_dir.glob("*.shp"))
-        if len(shps) == 1:
-            return shps[0]
-    raise FileNotFoundError(
-        f"Footprint shapefile not found for {image_id} in {mosaic_dir}/footprint/"
-    )
+def write_footprint_shp_from_corners(
+    shp_path: Path,
+    image_id: str,
+    corners: List[Tuple[float, float]],
+) -> None:
+    """Write a 5-vertex closed-polygon shapefile (UL→UR→LR→LL→UL) in EPSG:4326."""
+    if len(corners) != 4:
+        raise RuntimeError(f"Need 4 corners for {image_id}, got {len(corners)}")
+    shp_path.parent.mkdir(parents=True, exist_ok=True)
+    drv = ogr.GetDriverByName("ESRI Shapefile")
+    if shp_path.exists():
+        drv.DeleteDataSource(str(shp_path))
+    ds = drv.CreateDataSource(str(shp_path))
+    srs = osr.SpatialReference(); srs.ImportFromEPSG(4326)
+    srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    lyr = ds.CreateLayer("footprint", srs, ogr.wkbPolygon)
+    lyr.CreateField(ogr.FieldDefn("image_id", ogr.OFTString))
+    ring = ogr.Geometry(ogr.wkbLinearRing)
+    for lon, lat in corners:
+        ring.AddPoint_2D(lon, lat)
+    ring.AddPoint_2D(corners[0][0], corners[0][1])  # close ring
+    poly = ogr.Geometry(ogr.wkbPolygon)
+    poly.AddGeometry(ring)
+    feat = ogr.Feature(lyr.GetLayerDefn())
+    feat.SetField("image_id", image_id)
+    feat.SetGeometry(poly)
+    lyr.CreateFeature(feat)
+    feat = None
+    ds = None
 
 
-def find_corner_coords_file(mosaic_dir: Path, image_id: str) -> Path:
-    """Find *_corner_coords_wgs84.txt in mosaic_dir (MODE B)."""
-    candidate = mosaic_dir / f"{image_id}_corner_coords_wgs84.txt"
-    if candidate.is_file():
-        return candidate
-    matches = list(mosaic_dir.glob("*_corner_coords_wgs84.txt"))
-    if len(matches) == 1:
-        return matches[0]
-    raise FileNotFoundError(
-        f"Corner coords file not found for {image_id} in {mosaic_dir}"
+def resolve_corners_and_footprint(
+    image_id: str,
+    mosaic_dir: Path,
+    aux_meta_dir: Path,
+) -> Tuple[List[Tuple[float, float]], str, Path]:
+    """
+    Resolve corner source with priority: tfwx → USGS metadata.
+
+    Returns (corners, source_tag, footprint_shp_path).
+
+    - If tfwx is the source: writes a refined footprint shp inside
+      <mosaic_dir>/for_footprint_refinement/<image_id>_refined_footprint.shp
+      and returns that path.
+    - If metadata is the source: returns the existing metadata-derived
+      <mosaic_dir>/footprint/<image_id>_footprint.shp path.
+    """
+    corners = corners_from_refinement_georef(image_id, mosaic_dir)
+    if corners is not None:
+        refined_shp = (
+            mosaic_dir
+            / "for_footprint_refinement"
+            / f"{image_id}_refined_footprint.shp"
+        )
+        write_footprint_shp_from_corners(refined_shp, image_id, corners)
+        return corners, "tfwx+aux.xml", refined_shp
+
+    corners = corners_from_metadata_txt(aux_meta_dir, image_id)
+    if corners is not None:
+        meta_shp = mosaic_dir / "footprint" / f"{image_id}_footprint.shp"
+        if not meta_shp.is_file():
+            raise FileNotFoundError(
+                f"Metadata corners resolved but footprint shp missing: {meta_shp}"
+            )
+        return corners, "metadata", meta_shp
+
+    raise RuntimeError(
+        f"No corner source available for {image_id} "
+        f"(tried tfwx in {mosaic_dir}/for_footprint_refinement/ and "
+        f"metadata in {aux_meta_dir})"
     )
 
 
@@ -283,6 +442,11 @@ def main() -> int:
         default=79999,
         help="ASP max pixel dimension limit to validate output DEM (default: 79999)",
     )
+    parser.add_argument(
+        "--aux-meta-dir",
+        default="/home/developer/KH_Sat_Imgery_Processing/data/aux_files/metadata",
+        help="Directory holding <image_id>.txt USGS metadata files (MODE B fallback corner source)",
+    )
     args = parser.parse_args()
 
     dem_path = Path(args.dem)
@@ -353,16 +517,17 @@ def main() -> int:
         img1_id = mdir1.name
         img2_id = mdir2.name
 
-        shp1 = find_footprint_shp(mdir1, img1_id)
-        shp2 = find_footprint_shp(mdir2, img2_id)
+        aux_meta_dir = Path(args.aux_meta_dir)
 
-        cc1 = find_corner_coords_file(mdir1, img1_id)
-        cc2 = find_corner_coords_file(mdir2, img2_id)
-        corner_str_1 = parse_corner_coords(cc1)
-        corner_str_2 = parse_corner_coords(cc2)
+        corners_1, src_1, shp1 = resolve_corners_and_footprint(img1_id, mdir1, aux_meta_dir)
+        corners_2, src_2, shp2 = resolve_corners_and_footprint(img2_id, mdir2, aux_meta_dir)
+        corner_str_1 = corners_to_camgen_str(corners_1)
+        corner_str_2 = corners_to_camgen_str(corners_2)
 
         pair_name = derive_pair_name_from_ids(img1_id, img2_id)
         log_info(f"MODE B: mosaic dirs | pair_name={pair_name}")
+        log_info(f"  corner_source_{img1_id}={src_1}  footprint_shp={shp1}")
+        log_info(f"  corner_source_{img2_id}={src_2}  footprint_shp={shp2}")
 
     # -----------------------------------------------------------------------
     # Build union geometry and output DEM

@@ -360,7 +360,7 @@ class PipelineGui:
                 "Full pipeline",
                 "Preprocess only (A)",
                 "Repreprocess single image (A)",
-                "Build Pair DEMs (A7 only)",
+                "Build Pair DEMs + cam_gen Corners (A7 only)",
                 "Process + Postprocess (B+C)",
                 "Postprocess only (C)",
                 "Regenerate NITFs (C1 only)",
@@ -630,7 +630,7 @@ class PipelineGui:
         ).grid(row=1, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 2))
         self._make_checkbox(
             frame,
-            "Skip pair DEM building (A7 — reuse existing pair DEMs)",
+            "Skip pair DEM + cam_gen corners (A7 — reuse existing pair DEMs and corner files)",
             self.skip_pair_dems_var,
         ).grid(row=2, column=0, columnspan=4, sticky="w", padx=4, pady=(0, 8))
         ttk.Label(frame, text="Processing chain:", style="Panel.TLabel").grid(
@@ -643,7 +643,7 @@ class PipelineGui:
             "A4: Build full-resolution mosaics + sub16 downsampled versions",
             "A5: Sync metadata and footprint files to aux directories",
             "A6: Auto-pair selection based on overlap (writes pair_config.yaml)",
-            "A7: Build pair DEMs (clip source DEM to pair footprint extent)",
+            "A7: Build pair DEMs and compute cam_gen corner files (tfwx → metadata)",
         ], start_row=4)
 
     def _build_tab_b(self, frame: ttk.Frame) -> None:
@@ -1241,7 +1241,7 @@ class PipelineGui:
             "Full pipeline":                     (False, False, False, False),
             "Preprocess only (A)":               (False, True,  True,  True),
             "Repreprocess single image (A)":      (False, True,  True,  True),
-            "Build Pair DEMs (A7 only)":         (True,  True,  True,  True),
+            "Build Pair DEMs + cam_gen Corners (A7 only)":         (True,  True,  True,  True),
             "Process + Postprocess (B+C)":       (True,  False, False, False),
             "Postprocess only (C)":              (True,  True,  False, False),
             "Regenerate NITFs (C1 only)":        (True,  True,  False, True),
@@ -1325,7 +1325,7 @@ class PipelineGui:
             cmd.append("--skip-postprocess")
         if self.no_rpc_refine_var.get():
             cmd.append("--no-rpc-refinement")
-        if self.scope_var.get() == "Build Pair DEMs (A7 only)":
+        if self.scope_var.get() == "Build Pair DEMs + cam_gen Corners (A7 only)":
             cmd.append("--build-pair-dems")
         if self.use_gcp_var.get():
             cmd.append("--use-gcp")
