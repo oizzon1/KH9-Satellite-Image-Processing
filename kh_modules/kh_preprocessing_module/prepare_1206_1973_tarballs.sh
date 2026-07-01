@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-SRC_DIR="/mnt/d/Work/KH9_BaseMaps_GR/KH9_RAW_Images/IMAGES_PELLA_PIERIA_IMATHIA/1206_1973"
+SRC_DIR="/mnt/e/USGS"
 DEST_WIN="/mnt/d/Work/KH9_BaseMaps_GR/KH9_RAW_Images/IMAGES_PELLA_PIERIA_IMATHIA"
 PROJECT_TGZ="/home/developer/KH_Sat_Imgery_Processing/data/images/tgz"
 PROJECT_META="/home/developer/KH_Sat_Imgery_Processing/data/aux_files/metadata"

@@ -1145,7 +1145,7 @@ def prep_pair_dem(
     pair_paths: PairRunPaths,
 ) -> Tuple[Path, Path, str]:
     _step(f"Pair DEM build: {img1} x {img2}")
-    script = REPO_ROOT / "kh_modules" / "kh_preprocessing_module" / "stage_a6_build_dem_pair.py"
+    script = REPO_ROOT / "kh_modules" / "kh_preprocessing_module" / "stage_a7_build_dem_pair.py"
     mdir1 = ctx.mosaics_root / img1
     mdir2 = ctx.mosaics_root / img2
     pair_dem_name = derive_pair_dem_name(img1, img2)

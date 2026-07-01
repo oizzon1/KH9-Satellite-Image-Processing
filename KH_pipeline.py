@@ -522,11 +522,9 @@ def _cleanup_pair_safe(pair_asp_dir: Path, pair_rpc_dir: Path) -> tuple[int, int
     removed_items = 0
     targets: List[Path] = []
 
-    # Keep final/refined products (cameras, BA reports, val2/val3, final RPC/NITF).
+    # Keep final/refined products (cameras, BA reports, val0/val1/val2/val3, final RPC/NITF).
     # Remove heavy intermediates that can be regenerated.
     targets.extend([
-        pair_asp_dir / "val0",
-        pair_asp_dir / "val1",
         pair_asp_dir / "stereo_pass1",
         pair_asp_dir / "stereo_pass2",
         pair_rpc_dir / "tmp_rpc",

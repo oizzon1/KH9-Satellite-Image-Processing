@@ -1224,7 +1224,7 @@ def prep_pair_dem(
     pair_paths: PairRunPaths,
 ) -> Tuple[Path, Path, str]:
     _step(f"Pair DEM build: {img1} x {img2}")
-    script = REPO_ROOT / "kh_modules" / "kh_preprocessing_module" / "stage_a6_build_dem_pair.py"
+    script = REPO_ROOT / "kh_modules" / "kh_preprocessing_module" / "stage_a7_build_dem_pair.py"
     mdir1 = ctx.mosaics_root / img1
     mdir2 = ctx.mosaics_root / img2
     pair_dem_name = derive_pair_dem_name(img1, img2)
@@ -3141,6 +3141,16 @@ def process_pair(ctx: RunContext, pair: PairCandidate) -> bool:
         return True
 
     # RPC/NITF for mosaics (full mosaic when valid; auto-tiles when oversized)
+    if ctx.args.aoi_path:
+        _s_aoi_p = Path(ctx.args.aoi_path)
+        _s_aoi_nm = _s_aoi_p.parent.name if _s_aoi_p.stem.lower() == "boundary" else _s_aoi_p.stem
+        _nitf_sentinel = ctx.results_rpc_root / _s_aoi_nm / pair_name / "COPIED_TO_WINDOWS.txt"
+    else:
+        _nitf_sentinel = paths.rpc_dir / "COPIED_TO_WINDOWS.txt"
+    if ctx.args.resume and is_nonempty_file(_nitf_sentinel):
+        _ok(f"Resume: NITF already copied to Windows ({_nitf_sentinel}). Skipping.")
+        return True
+
     _section("Stage C1 - NITF RPC Generation")
     cam2rpc_bin = find_cam2rpc(ctx.args.cam2rpc_bin)
     gdalinfo_bin = check_exe(ctx.args.gdalinfo_bin)
@@ -3419,6 +3429,16 @@ def process_pair_rpc_only(ctx: RunContext, pair: PairCandidate) -> bool:
         _ok(f"RPC output dir: {ctx.results_rpc_root / _aoi_nm / pair_name}")
     else:
         _ok(f"RPC output dir: {paths.rpc_dir}")
+
+    if ctx.args.aoi_path:
+        _s_aoi_p = Path(ctx.args.aoi_path)
+        _s_aoi_nm = _s_aoi_p.parent.name if _s_aoi_p.stem.lower() == "boundary" else _s_aoi_p.stem
+        sentinel_path = ctx.results_rpc_root / _s_aoi_nm / pair_name / "COPIED_TO_WINDOWS.txt"
+    else:
+        sentinel_path = paths.rpc_dir / "COPIED_TO_WINDOWS.txt"
+    if ctx.args.resume and is_nonempty_file(sentinel_path):
+        _ok(f"Resume: NITF already copied to Windows ({sentinel_path}). Skipping.")
+        return True
 
     full1, _ = get_mosaic_paths(img1, ctx.mosaics_root)
     full2, _ = get_mosaic_paths(img2, ctx.mosaics_root)
